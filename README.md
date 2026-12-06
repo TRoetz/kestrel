@@ -19,6 +19,7 @@
 
 <p>
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#command-examples">Commands</a> &nbsp;·&nbsp;
   <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#which-card-is-this-for">GPU Guide</a> &nbsp;·&nbsp;
   <a href="#whats-under-the-hood">Architecture</a> &nbsp;·&nbsp;
@@ -68,6 +69,92 @@ No Zig compiler, no Intel oneAPI, and no runtime shader JIT stalls. You only nee
 - `mmproj-F16.gguf` (`768×768` vision encoder; pass `--no-vision` to skip)
 
 `kestrel serve` listens on `http://127.0.0.1:8080/v1` with OpenAI-compatible SSE streaming, tool calling, `768×768` GPU vision, and **SealKV (`K4V2` / `K2V2` / `K4V4`)** CPTC trellis-coded KV cache (`262K` context on 12+ GB or 10 GB B570 with `--kv k2v2`, auto `128K` on 10 GB with default `k4v2`). Point **Cline**, **Roo Code**, **OpenCode**, or **Open WebUI** straight at it.
+
+---
+
+## Command Examples
+
+All commands auto-detect weights inside `.\models\` after `kestrel pull` (no `--model` / `--ple` / `--mmproj` flags needed).
+
+### Download weights (`pull`)
+
+```powershell
+# Download packed model + PLE shard + Vision encoder into .\models\ (~31.5 GB, resumable)
+.\kestrel.exe pull
+
+# Skip the 0.84 GB Vision encoder (text-only setup)
+.\kestrel.exe pull --no-vision
+
+# Download into a custom directory
+.\kestrel.exe pull --dir D:\models
+```
+
+### Run the OpenAI-compatible server (`serve`)
+
+```powershell
+# Default server on http://127.0.0.1:8080/v1 (SealKV K4V2 + Vision + 0.9/0.6 thinking temp)
+.\kestrel.exe serve
+
+# 10 GB Arc B570: unlock full 262K context (or free ~690 MiB VRAM for more L1 experts on 12+ GB)
+.\kestrel.exe serve --kv k2v2
+
+# Custom port, thinking token cap, and explicit sampling overrides
+.\kestrel.exe serve --port 11434 --think-budget 4096 --think-temp 0.9 --temp 0.6
+
+# Cap L2 RAM usage (e.g. if other apps need RAM) or context window
+.\kestrel.exe serve --ctx 65536 --l2-ram-gb 10
+
+# Select a specific Intel GPU on multi-GPU / iGPU+dGPU machines
+.\kestrel.exe probe
+.\kestrel.exe serve --gpu 1
+
+# Load weights from a custom folder outside .\models\
+.\kestrel.exe serve `
+  --model D:\models\Qwen4-35B-A3B-UD-IQ3_S.kestrel `
+  --ple   D:\models\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf `
+  --mmproj D:\models\mmproj-F16.gguf
+```
+
+Send a quick request to the running server:
+
+```powershell
+curl.exe http://127.0.0.1:8080/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Write a short quicksort in Zig."}],"reasoning_effort":"high","thinking_token_budget":2048}'
+```
+
+### Single-shot CLI generation (`run`)
+
+```powershell
+# Fast non-thinking reply in the terminal
+.\kestrel.exe run --tokens 256 --prompt "Explain Intel Xe2 XMX DPAS in 4 bullet points."
+
+# Reasoning mode with <think>...</think> (uses 0.9 temp while thinking, 0.6 on final answer)
+.\kestrel.exe run --thinking --tokens 1024 --prompt "What is 17 * 23 + 11? Show steps briefly."
+
+# Deterministic greedy decode with lossless SealKV K4V4
+.\kestrel.exe run --kv k4v4 --temp 0 --tokens 256 --prompt "List the first 10 prime numbers."
+```
+
+### Benchmark, profile & verify (`bench`, `verify`, `probe`)
+
+```powershell
+# Standard 4096 prompt + 128 decode benchmark (appends a row to BENCHMARKS.md)
+.\kestrel.exe bench
+
+# Benchmark SealKV K2V2 or a custom prompt/output length
+.\kestrel.exe bench --kv k2v2
+.\kestrel.exe bench --prompt-tokens 8192 --tokens 128
+
+# Print per-op GPU/CPU timings for prefill and decode
+.\kestrel.exe bench --profile
+
+# Verify GPU hybrid / batch / macro math parity against single-token reference
+.\kestrel.exe verify
+
+# List detected Intel Level Zero GPUs and VRAM sizes
+.\kestrel.exe probe
+```
 
 ---
 

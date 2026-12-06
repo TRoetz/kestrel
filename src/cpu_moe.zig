@@ -1,0 +1,398 @@
+const std = @import("std");
+const g = @import("geometry.zig");
+const gguf = @import("gguf.zig");
+const ops = @import("ops.zig");
+const pack = @import("pack.zig");
+const quant = @import("quant_cpu.zig");
+
+pub const MissExpert = struct {
+    slot_bytes: []const u8,
+    layout: pack.ExpertLayout,
+    scale: f32,
+};
+
+pub const PrefillMiss = struct {
+    slot_bytes: []const u8,
+    layout: pack.ExpertLayout,
+    tok_ids: []const i32,
+    tok_w: []const f32,
+};
+
+const max_workers: usize = 15;
+
+pub const Pool = struct {
+    threads: [max_workers]std.Thread = undefined,
+    n_workers: usize = 5,
+    gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    stop: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    phase: u32 = 0,
+
+    misses: [g.routed]MissExpert = undefined,
+    n_miss: usize = 0,
+    xq: [g.hidden / 32]quant.ActQ8_32Cpu = undefined,
+    hq: [g.routed][g.feed_forward / 32]quant.ActQ8_32Cpu = undefined,
+    hidden: [g.routed][g.feed_forward]f32 = undefined,
+    out: [g.hidden]f32 = undefined,
+
+    pf_misses: []const PrefillMiss = &.{},
+    pf_xq: []const quant.ActQ8_32Cpu = &.{},
+    pf_out: []f32 = &.{},
+    pf_m: usize = 0,
+    pf_thread_out: [][g.prefill_chunk * g.hidden]f32 = &.{},
+
+    cp_srcs: [16][*]const u8 = undefined,
+    cp_dst: [*]u8 = undefined,
+    cp_stride: usize = 0,
+    cp_count: usize = 0,
+    sc_x: [*]f32 = undefined,
+    sc_upd: [*]const f32 = undefined,
+    sc_inj: [*]const f32 = undefined,
+    sc_m: usize = 0,
+    sc_x_bf16: [*]u16 = undefined,
+
+    pub fn init(alloc: std.mem.Allocator) !*Pool {
+        const self = try alloc.create(Pool);
+        errdefer alloc.destroy(self);
+        self.* = .{};
+        const logical = std.Thread.getCpuCount() catch 12;
+
+        const phys = if (logical >= 4) @max(@as(usize, 2), logical / 2) else @max(@as(usize, 1), logical);
+        const total = @min(max_workers + 1, phys);
+        self.n_workers = if (total > 1) total - 1 else 0;
+        self.pf_thread_out = try alloc.alloc([g.prefill_chunk * g.hidden]f32, self.n_workers + 1);
+        errdefer alloc.free(self.pf_thread_out);
+        for (0..self.n_workers) |i| {
+            self.threads[i] = try std.Thread.spawn(.{}, workerMain, .{ self, i + 1 });
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Pool, alloc: std.mem.Allocator) void {
+        self.stop.store(1, .release);
+        _ = self.gen.fetchAdd(1, .acq_rel);
+        for (self.threads[0..self.n_workers]) |*t| t.join();
+        if (self.pf_thread_out.len > 0) alloc.free(self.pf_thread_out);
+        alloc.destroy(self);
+    }
+
+    fn runSlice(self: *Pool, tid: usize) void {
+        const total_threads = self.n_workers + 1;
+        if (self.phase == 0) {
+
+            const n_blk = g.feed_forward / 32;
+            const base_blk = n_blk / total_threads;
+            const rem_blk = n_blk % total_threads;
+            const b0 = tid * base_blk + @min(tid, rem_blk);
+            const b1 = b0 + base_blk + @as(usize, if (tid < rem_blk) 1 else 0);
+            const r0 = b0 * 32;
+            const r1 = b1 * 32;
+            if (r0 >= r1) return;
+            for (0..self.n_miss) |mi| {
+                const me = self.misses[mi];
+                const gate_raw = me.layout.matrix(me.slot_bytes, 0);
+                const up_raw = me.layout.matrix(me.slot_bytes, 1);
+                const g_rb: usize = @intCast(me.layout.codec[0].rowBytes(g.hidden));
+                const u_rb: usize = @intCast(me.layout.codec[1].rowBytes(g.hidden));
+                if (me.layout.codec[0] == .q4_xe2 and me.layout.codec[1] == .q4_xe2) {
+
+                    var gbuf: [g.feed_forward]f32 = undefined;
+                    var r = r0;
+                    while (r + 1 < r1) : (r += 2) {
+                        const gv2 = quant.dot2RowsQ4Xe2Avx2(
+                            gate_raw[r * g_rb ..][0..g_rb],
+                            gate_raw[(r + 1) * g_rb ..][0..g_rb],
+                            &self.xq,
+                            g.hidden / 32,
+                        );
+                        gbuf[r - r0] = ops.silu(gv2[0]);
+                        gbuf[r + 1 - r0] = ops.silu(gv2[1]);
+                    }
+                    if (r < r1) {
+                        var gv: [12]f32 = undefined;
+                        quant.dotRowQ8BatchAvx2(.q4_xe2, gate_raw[r * g_rb ..][0..g_rb], &self.xq, g.hidden / 32, 1, &gv);
+                        gbuf[r - r0] = ops.silu(gv[0]);
+                    }
+                    r = r0;
+                    while (r + 1 < r1) : (r += 2) {
+                        const uv2 = quant.dot2RowsQ4Xe2Avx2(
+                            up_raw[r * u_rb ..][0..u_rb],
+                            up_raw[(r + 1) * u_rb ..][0..u_rb],
+                            &self.xq,
+                            g.hidden / 32,
+                        );
+                        self.hidden[mi][r] = gbuf[r - r0] * uv2[0];
+                        self.hidden[mi][r + 1] = gbuf[r + 1 - r0] * uv2[1];
+                    }
+                    if (r < r1) {
+                        var uv: [12]f32 = undefined;
+                        quant.dotRowQ8BatchAvx2(.q4_xe2, up_raw[r * u_rb ..][0..u_rb], &self.xq, g.hidden / 32, 1, &uv);
+                        self.hidden[mi][r] = gbuf[r - r0] * uv[0];
+                    }
+                } else {
+                    var gv: [12]f32 = undefined;
+                    var uv: [12]f32 = undefined;
+                    for (r0..r1) |r| {
+                        quant.dotRowQ8BatchAvx2(me.layout.codec[0], gate_raw[r * g_rb ..][0..g_rb], &self.xq, g.hidden / 32, 1, &gv);
+                        quant.dotRowQ8BatchAvx2(me.layout.codec[1], up_raw[r * u_rb ..][0..u_rb], &self.xq, g.hidden / 32, 1, &uv);
+                        self.hidden[mi][r] = ops.silu(gv[0]) * uv[0];
+                    }
+                }
+                quant.quantizeX_Q8_32_cpu(self.hidden[mi][r0..r1], self.hq[mi][b0..b1]);
+            }
+        } else if (self.phase == 1) {
+            const rows_per = (g.hidden + total_threads - 1) / total_threads;
+            const r0 = tid * rows_per;
+            const r1 = @min(g.hidden, r0 + rows_per);
+            if (r0 >= r1) return;
+
+            @memset(self.out[r0..r1], 0.0);
+            var dv: [12]f32 = undefined;
+            for (0..self.n_miss) |mi| {
+                const me = self.misses[mi];
+                const dn_raw = me.layout.matrix(me.slot_bytes, 2);
+                const d_rb: usize = @intCast(me.layout.codec[2].rowBytes(g.feed_forward));
+                const sc = me.scale;
+                if (me.layout.codec[2] == .q4_xe2) {
+                    var r = r0;
+                    while (r + 1 < r1) : (r += 2) {
+                        const dv2 = quant.dot2RowsQ4Xe2Avx2(
+                            dn_raw[r * d_rb ..][0..d_rb],
+                            dn_raw[(r + 1) * d_rb ..][0..d_rb],
+                            &self.hq[mi],
+                            g.feed_forward / 32,
+                        );
+                        self.out[r] += dv2[0] * sc;
+                        self.out[r + 1] += dv2[1] * sc;
+                    }
+                    if (r < r1) {
+                        quant.dotRowQ8BatchAvx2(.q4_xe2, dn_raw[r * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32, 1, &dv);
+                        self.out[r] += dv[0] * sc;
+                    }
+                } else {
+                    for (r0..r1) |r| {
+                        quant.dotRowQ8BatchAvx2(me.layout.codec[2], dn_raw[r * d_rb ..][0..d_rb], &self.hq[mi], g.feed_forward / 32, 1, &dv);
+                        self.out[r] += dv[0] * sc;
+                    }
+                }
+            }
+        } else if (self.phase == 3) {
+
+            const total_bytes = self.cp_count * self.cp_stride;
+            const chunk = (total_bytes + total_threads - 1) / total_threads;
+            const b0 = tid * chunk;
+            const b1 = @min(total_bytes, b0 + chunk);
+            var pos = b0;
+            while (pos < b1) {
+                const idx = pos / self.cp_stride;
+                const off = pos % self.cp_stride;
+                const len = @min(b1 - pos, self.cp_stride - off);
+                @memcpy((self.cp_dst + pos)[0..len], (self.cp_srcs[idx] + off)[0..len]);
+                pos += len;
+            }
+        } else if (self.phase == 4) {
+
+            const per = (self.sc_m + total_threads - 1) / total_threads;
+            const t0 = tid * per;
+            const t1 = @min(self.sc_m, t0 + per);
+            const Vec = @Vector(8, f32);
+            for (t0..t1) |ti| {
+                const u_row = self.sc_upd + ti * g.hidden;
+                const x_row = self.sc_x + ti * g.residual;
+                const inj = self.sc_inj + ti * g.streams;
+                for (0..g.streams) |s| {
+                    const sc: Vec = @splat(2.0 / (1.0 + @exp(-inj[s])));
+                    const xs = x_row + s * g.hidden;
+                    var d: usize = 0;
+                    while (d < g.hidden) : (d += 8) {
+                        const xv: Vec = xs[d..][0..8].*;
+                        const uv: Vec = u_row[d..][0..8].*;
+                        xs[d..][0..8].* = @mulAdd(Vec, sc, uv, xv);
+                    }
+                }
+            }
+        } else if (self.phase == 5) {
+
+            const per = (self.sc_m + total_threads - 1) / total_threads;
+            const t0 = tid * per;
+            const t1 = @min(self.sc_m, t0 + per);
+            const VecF = @Vector(8, f32);
+            const VecU32 = @Vector(8, u32);
+            const VecU16 = @Vector(8, u16);
+            const sh16: @Vector(8, u5) = @splat(16);
+            const bias: VecU32 = @splat(0x7FFF);
+            const ones: VecU32 = @splat(1);
+            for (t0..t1) |ti| {
+                const u_row = self.sc_upd + ti * g.hidden;
+                const x_row = self.sc_x_bf16 + ti * g.residual;
+                const inj = self.sc_inj + ti * g.streams;
+                for (0..g.streams) |s| {
+                    const sc: VecF = @splat(2.0 / (1.0 + @exp(-inj[s])));
+                    const xs = x_row + s * g.hidden;
+                    var d: usize = 0;
+                    while (d < g.hidden) : (d += 8) {
+                        const raw16: VecU16 = xs[d..][0..8].*;
+                        const bits32: VecU32 = @as(VecU32, raw16) << sh16;
+                        const xv: VecF = @bitCast(bits32);
+                        const uv: VecF = u_row[d..][0..8].*;
+                        const res: VecF = @mulAdd(VecF, sc, uv, xv);
+                        const rb: VecU32 = @bitCast(res);
+                        const rounded = rb +% bias +% ((rb >> sh16) & ones);
+                        const out16: VecU16 = @truncate(rounded >> sh16);
+                        xs[d..][0..8].* = out16;
+                    }
+                }
+            }
+        } else {
+
+            const out_buf = self.pf_thread_out[tid][0 .. self.pf_m * g.hidden];
+            @memset(out_buf, 0);
+            var local_xq: [12 * (g.hidden / 32)]quant.ActQ8_32Cpu = undefined;
+            var local_h: [12][g.feed_forward]f32 = undefined;
+            var local_hq: [12 * (g.feed_forward / 32)]quant.ActQ8_32Cpu = undefined;
+            var gv: [12]f32 = undefined;
+            var uv: [12]f32 = undefined;
+            var dv: [12]f32 = undefined;
+
+            var mi = tid;
+            while (mi < self.pf_misses.len) : (mi += total_threads) {
+                const pm = self.pf_misses[mi];
+                const nt = pm.tok_ids.len;
+                std.debug.assert(nt > 0 and nt <= 12);
+                const nb_h = g.hidden / 32;
+                const nb_f = g.feed_forward / 32;
+                for (0..nt) |ti| {
+                    const tok: usize = @intCast(pm.tok_ids[ti]);
+                    @memcpy(local_xq[ti * nb_h ..][0..nb_h], self.pf_xq[tok * nb_h ..][0..nb_h]);
+                }
+                const gate_raw = pm.layout.matrix(pm.slot_bytes, 0);
+                const up_raw = pm.layout.matrix(pm.slot_bytes, 1);
+                const dn_raw = pm.layout.matrix(pm.slot_bytes, 2);
+                const g_rb: usize = @intCast(pm.layout.codec[0].rowBytes(g.hidden));
+                const u_rb: usize = @intCast(pm.layout.codec[1].rowBytes(g.hidden));
+                const d_rb: usize = @intCast(pm.layout.codec[2].rowBytes(g.feed_forward));
+
+                for (0..g.feed_forward) |r| {
+                    quant.dotRowQ8BatchAvx2(pm.layout.codec[0], gate_raw[r * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv);
+                    quant.dotRowQ8BatchAvx2(pm.layout.codec[1], up_raw[r * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv);
+                    for (0..nt) |ti| local_h[ti][r] = ops.silu(gv[ti]) * uv[ti];
+                }
+                for (0..nt) |ti| {
+                    quant.quantizeX_Q8_32_cpu(&local_h[ti], local_hq[ti * nb_f ..][0..nb_f]);
+                }
+                for (0..g.hidden) |r| {
+                    quant.dotRowQ8BatchAvx2(pm.layout.codec[2], dn_raw[r * d_rb ..][0..d_rb], &local_hq, nb_f, nt, &dv);
+                    for (0..nt) |ti| {
+                        const tok: usize = @intCast(pm.tok_ids[ti]);
+                        out_buf[tok * g.hidden + r] += dv[ti] * pm.tok_w[ti];
+                    }
+                }
+            }
+        }
+    }
+
+    fn workerMain(self: *Pool, tid: usize) void {
+        var seen: u32 = 0;
+        while (true) {
+            var spins: u32 = 0;
+            while (true) {
+                const cur = self.gen.load(.acquire);
+                if (cur != seen) {
+                    seen = cur;
+                    break;
+                }
+                if (self.stop.load(.acquire) != 0) return;
+                spins += 1;
+                if (spins < 300_000) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    std.Thread.yield() catch {};
+                }
+            }
+            if (self.stop.load(.acquire) != 0) return;
+            self.runSlice(tid);
+            _ = self.done.fetchAdd(1, .acq_rel);
+        }
+    }
+
+    fn dispatch(self: *Pool, phase: u32) void {
+        self.phase = phase;
+        self.done.store(0, .release);
+        _ = self.gen.fetchAdd(1, .acq_rel);
+        self.runSlice(0);
+        while (self.done.load(.acquire) < self.n_workers) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn run(self: *Pool, x: *const [g.hidden]f32, misses: []const MissExpert) *const [g.hidden]f32 {
+        self.n_miss = misses.len;
+        @memcpy(self.misses[0..misses.len], misses);
+        quant.quantizeX_Q8_32_cpu(x, &self.xq);
+        self.dispatch(0);
+        self.dispatch(1);
+        return &self.out;
+    }
+
+    pub fn runPreQuant(self: *Pool, xq: *const [g.hidden / 32]quant.ActQ8_32Cpu, misses: []const MissExpert) *const [g.hidden]f32 {
+        self.n_miss = misses.len;
+        @memcpy(self.misses[0..misses.len], misses);
+        @memcpy(&self.xq, xq);
+        self.dispatch(0);
+        self.dispatch(1);
+        return &self.out;
+    }
+
+    pub fn runPreQuantGu(self: *Pool, xq: *const [g.hidden / 32]quant.ActQ8_32Cpu, misses: []const MissExpert) void {
+        self.n_miss = misses.len;
+        @memcpy(self.misses[0..misses.len], misses);
+        @memcpy(&self.xq, xq);
+        self.dispatch(0);
+    }
+
+    pub fn runPreQuantDn(self: *Pool) *const [g.hidden]f32 {
+        self.dispatch(1);
+        return &self.out;
+    }
+
+    pub fn parallelHcScatterBf16(self: *Pool, x_bf16: [*]u16, upd: [*]const f32, inj: [*]const f32, m: usize) void {
+        self.sc_x_bf16 = x_bf16;
+        self.sc_upd = upd;
+        self.sc_inj = inj;
+        self.sc_m = m;
+        self.dispatch(5);
+    }
+
+    pub fn parallelHcScatter(self: *Pool, x: [*]f32, upd: [*]const f32, inj: [*]const f32, m: usize) void {
+        self.sc_x = x;
+        self.sc_upd = upd;
+        self.sc_inj = inj;
+        self.sc_m = m;
+        self.dispatch(4);
+    }
+
+    pub fn parallelStageCopy(self: *Pool, dst: [*]u8, srcs: []const [*]const u8, stride: usize) void {
+        self.cp_dst = dst;
+        @memcpy(self.cp_srcs[0..srcs.len], srcs);
+        self.cp_stride = stride;
+        self.cp_count = srcs.len;
+        self.dispatch(3);
+    }
+
+    pub fn runPrefillMisses(self: *Pool, x_batch: []const f32, m: usize, misses: []const PrefillMiss, xq_scratch: []quant.ActQ8_32Cpu, dst: []f32) void {
+        const nb_h = g.hidden / 32;
+        for (0..m) |ti| {
+            quant.quantizeX_Q8_32_cpu(x_batch[ti * g.hidden ..][0..g.hidden], xq_scratch[ti * nb_h ..][0..nb_h]);
+        }
+        self.pf_misses = misses;
+        self.pf_xq = xq_scratch;
+        self.pf_m = m;
+        self.dispatch(2);
+        const total = m * g.hidden;
+        @memcpy(dst[0..total], self.pf_thread_out[0][0..total]);
+        for (1..self.n_workers + 1) |tid| {
+            const src = self.pf_thread_out[tid][0..total];
+            for (dst[0..total], src) |*d, v| d.* += v;
+        }
+    }
+};

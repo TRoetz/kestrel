@@ -1,0 +1,32 @@
+name: Benchmark Submission
+description: Submit your Intel Arc hardware benchmark results for BENCHMARKS.md
+title: "[Benchmark] <GPU model> (<VRAM> GB) + <CPU> + <RAM> GB DDR4/DDR5"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `.\kestrel.exe bench` and paste the output (or the Markdown row from `BENCHMARKS.md`) below.
+  - type: textarea
+    id: output
+    attributes:
+      label: kestrel bench output
+      description: Paste the full output or Markdown table row printed by `kestrel.exe bench`.
+      placeholder: "| Intel(R) Arc(TM) ... | ... | 32 GB | 100.0% | ... tok/s | ... tok/s | ...% | v1.0.0 |"
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: RAM type & speed (optional)
+      placeholder: "e.g. 32 GB DDR4-3200 or 32 GB DDR5-6000"
+  - type: input
+    id: driver
+    attributes:
+      label: Intel Arc driver version (optional)
+      placeholder: "e.g. 32.0.101.6651"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes (optional)
+      description: Any extra CLI flags used, OS version, or issues encountered.

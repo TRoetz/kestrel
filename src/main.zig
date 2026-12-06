@@ -1,0 +1,511 @@
+const std = @import("std");
+const gguf = @import("gguf.zig");
+const g = @import("geometry.zig");
+const pack = @import("pack.zig");
+const gpu = @import("gpu.zig");
+const tok = @import("tokenizer.zig");
+
+const Engine = @import("engine.zig").Engine;
+const sealkv = @import("sealkv.zig");
+const chat = @import("chat.zig");
+const generate = @import("generate.zig");
+const server = @import("server.zig");
+const bench_mod = @import("bench.zig");
+
+const default_model = "";
+const default_ple = "";
+
+const auto_model_path = "models\\Qwen4-35B-A3B-UD-IQ3_S.kestrel";
+const auto_ple_path = "models\\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf";
+const auto_mmproj_path = "models\\mmproj-F16.gguf";
+
+const PullFile = struct {
+    name: []const u8,
+    url: []const u8,
+    expected_bytes: u64,
+    label: []const u8,
+    is_vision: bool = false,
+};
+
+const pull_files = [_]PullFile{
+    .{
+        .name = "Qwen4-35B-A3B-UD-IQ3_S.kestrel",
+        .url = "https://huggingface.co/orphytype/Qwen4-35B-A3B-UD-IQ3_S-kestrel/resolve/main/Qwen4-35B-A3B-UD-IQ3_S.kestrel",
+        .expected_bytes = 21_041_045_504,
+        .label = "Packed model weights (~19.6 GiB)",
+    },
+    .{
+        .name = "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+        .url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+        .expected_bytes = 11_520_258_240,
+        .label = "PLE / n-gram shard (~10.7 GiB)",
+    },
+    .{
+        .name = "mmproj-F16.gguf",
+        .url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf",
+        .expected_bytes = 899_283_200,
+        .label = "Vision encoder (~0.84 GiB)",
+        .is_vision = true,
+    },
+};
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io.Writer) !void {
+    var dir: []const u8 = "models";
+    var no_vision = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const k = args[i];
+        if (eq(k, "--no-vision")) {
+            no_vision = true;
+        } else if (eq(k, "--dir")) {
+            i += 1;
+            if (i == args.len) return error.MissingOptionValue;
+            dir = args[i];
+        } else {
+            try out.print("Unknown pull option: {s}\nUsage: kestrel pull [--dir <path>] [--no-vision]\n", .{k});
+            try out.flush();
+            return error.UnknownOption;
+        }
+    }
+
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+
+    var total_files: usize = 0;
+    for (pull_files) |f| {
+        if (no_vision and f.is_vision) continue;
+        total_files += 1;
+    }
+
+    try out.print("kestrel pull -> {s} ({d} files)\n\n", .{ dir, total_files });
+    try out.flush();
+
+    var idx: usize = 0;
+    for (pull_files) |f| {
+        if (no_vision and f.is_vision) continue;
+        idx += 1;
+        const dest = try std.fs.path.join(alloc, &.{ dir, f.name });
+        defer alloc.free(dest);
+
+        if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st| {
+            if (f.expected_bytes > 0 and st.size == f.expected_bytes) {
+                try out.print("[{d}/{d}] {s} — already downloaded ({d:.2} GiB), skipping.\n", .{
+                    idx,
+                    total_files,
+                    f.name,
+                    @as(f64, @floatFromInt(st.size)) / (1024.0 * 1024.0 * 1024.0),
+                });
+                try out.flush();
+                continue;
+            } else if (st.size > 0) {
+                try out.print("[{d}/{d}] {s} — {s} (resuming from {d:.1} MiB)\n", .{
+                    idx,
+                    total_files,
+                    f.name,
+                    f.label,
+                    @as(f64, @floatFromInt(st.size)) / (1024.0 * 1024.0),
+                });
+            } else {
+                try out.print("[{d}/{d}] {s} — {s}\n", .{ idx, total_files, f.name, f.label });
+            }
+        } else |_| {
+            try out.print("[{d}/{d}] {s} — {s}\n", .{ idx, total_files, f.name, f.label });
+        }
+        try out.flush();
+
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "curl.exe", "-L", "-C", "-", "--fail", "--progress-bar", "-o", dest, f.url },
+        });
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| {
+                if (code != 0) {
+                    std.debug.print("error: curl.exe exited with code {d} while downloading {s}\n", .{ code, f.name });
+                    return error.DownloadFailed;
+                }
+            },
+            else => {
+                std.debug.print("error: curl.exe terminated abnormally while downloading {s}\n", .{f.name});
+                return error.DownloadFailed;
+            },
+        }
+        try out.writeAll("\n");
+        try out.flush();
+    }
+
+    try out.print("All files ready in {s}\\. Start the server with:\n  kestrel serve\n", .{dir});
+    try out.flush();
+}
+
+const Options = struct {
+    model: []const u8 = default_model,
+    ple: []const u8 = default_ple,
+    mmproj: ?[]const u8 = null,
+    dflash: ?[]const u8 = null,
+    dflash_k: usize = 4,
+    context: ?usize = null,
+    experts: usize = g.layers * g.experts,
+    new_tokens: ?usize = null,
+    prompt_tokens: usize = 4096,
+    port: u16 = 8080,
+    prompt: ?[]const u8 = null,
+    raw: bool = false,
+    thinking: bool = false,
+    pin: bool = true,
+    usm: bool = true,
+    gpu_qsa: bool = true,
+    think_budget: usize = 0,
+    ram_cap_gb: usize = 0,
+    l2_ram_gb: ?usize = null,
+    vram_cap_mb: usize = 0,
+    gpu_index: ?usize = null,
+    kv_mode: sealkv.Mode = .k4v2,
+    profile: bool = false,
+    top: usize = 10,
+    temp: ?f32 = null,
+    think_temp: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?usize = null,
+    min_p: ?f32 = null,
+    presence_penalty: ?f32 = null,
+
+    fn parse(args: []const [:0]const u8) !Options {
+        var opt: Options = .{};
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const k = args[i];
+            if (eq(k, "--raw")) {
+                opt.raw = true;
+            } else if (eq(k, "--thinking")) {
+                opt.thinking = true;
+            } else if (eq(k, "--no-pin")) {
+                opt.pin = false;
+            } else if (eq(k, "--usm-moe")) {
+                opt.usm = true;
+            } else if (eq(k, "--no-usm-moe")) {
+                opt.usm = false;
+            } else if (eq(k, "--no-gpu-qsa")) {
+                opt.gpu_qsa = false;
+            } else if (eq(k, "--kvq")) {
+
+            } else if (eq(k, "--profile")) {
+                opt.profile = true;
+            } else {
+                i += 1;
+                if (i == args.len) return error.MissingOptionValue;
+                const v = args[i];
+                if (eq(k, "--model")) opt.model = v else if (eq(k, "--ple")) opt.ple = v else if (eq(k, "--mmproj")) opt.mmproj = v else if (eq(k, "--dflash")) opt.dflash = v else if (eq(k, "--dflash-k")) opt.dflash_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--prompt")) opt.prompt = v else if (eq(k, "--prompt-tokens")) opt.prompt_tokens = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--ctx")) opt.context = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--tokens")) opt.new_tokens = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--expert-slots")) opt.experts = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--port")) opt.port = try std.fmt.parseInt(u16, v, 10) else if (eq(k, "--think-budget")) opt.think_budget = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--ram-cap")) opt.ram_cap_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--l2-ram-gb")) opt.l2_ram_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--vram-cap-mb")) opt.vram_cap_mb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--gpu")) opt.gpu_index = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--kv")) opt.kv_mode = try sealkv.Mode.parse(v) else if (eq(k, "--top")) opt.top = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--temp")) opt.temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--think-temp")) opt.think_temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-p")) opt.top_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-k")) opt.top_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--min-p")) opt.min_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--presence-penalty")) opt.presence_penalty = try std.fmt.parseFloat(f32, v) else return error.UnknownOption;
+            }
+        }
+        return opt;
+    }
+};
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std.Io.Writer) !void {
+    const io = init.io;
+    const alloc = std.heap.smp_allocator;
+    var opt = opt_in;
+    if (opt.model.len == 0 and opt.ple.len == 0) {
+        if (fileExists(io, auto_model_path) and fileExists(io, auto_ple_path)) {
+            opt.model = auto_model_path;
+            opt.ple = auto_ple_path;
+            if (opt.mmproj == null and fileExists(io, auto_mmproj_path)) {
+                opt.mmproj = auto_mmproj_path;
+            }
+        }
+    }
+    if (opt.model.len == 0 or opt.ple.len == 0) {
+        std.debug.print("No model specified. Run `kestrel pull` first or pass --model and --ple.\n", .{});
+        return error.MissingModelPath;
+    }
+    if ((eq(command, "run") or eq(command, "logits")) and opt.prompt == null) return error.MissingPrompt;
+    const load_begin = std.Io.Clock.awake.now(io);
+    const reserve_df: usize = if (opt.dflash != null) 390 else 0;
+    const engine = try Engine.initEx(io, alloc, opt.model, opt.ple, opt.context, opt.experts, opt.pin, opt.usm, opt.l2_ram_gb, opt.vram_cap_mb, reserve_df, opt.gpu_index, opt.kv_mode);
+    defer engine.deinit();
+    engine.qsa_gpu = opt.gpu_qsa;
+    engine.profile_detail = opt.profile;
+    engine.sampling = .{
+        .think_budget = opt.think_budget,
+        .temp = opt.temp,
+        .think_temp = opt.think_temp,
+        .top_p = opt.top_p,
+        .top_k = opt.top_k,
+        .min_p = opt.min_p,
+        .presence_penalty = opt.presence_penalty,
+    };
+    engine.setRamCapGb(opt.ram_cap_gb);
+    if (opt.mmproj) |mp| {
+        engine.vision = try @import("vision.zig").Vision.init(io, alloc, mp, &engine.device);
+        std.debug.print("vision encoder loaded (GPU-accelerated): {s}\n", .{mp});
+    }
+    if (opt.dflash) |dfp| {
+        engine.dflash_k = @max(2, @min(opt.dflash_k, 8));
+        try engine.loadDflash(dfp);
+    }
+    std.debug.print("kestrel / {s} | GPU {d:.1} MiB accounted / {d:.0} MiB VRAM | {d} expert slots | load {d:.1}s\n", .{
+        engine.kv_mode.name(),
+        @as(f64, @floatFromInt(engine.device.vram)) / (1024 * 1024),
+        @as(f64, @floatFromInt(engine.device.driver.vram_total_bytes)) / (1024 * 1024),
+        engine.expert_slots,
+        generate.seconds(io, load_begin),
+    });
+    if (eq(command, "verify")) {
+        const test_text = opt.prompt orelse "The capital of France is Paris. In mathematics, the Pythagorean theorem states that a^2 + b^2 = c^2 for any right triangle.";
+        const input = try engine.tokenizer.encode(alloc, test_text, false);
+        defer alloc.free(input);
+
+        const cmp = struct {
+            fn report(w: *std.Io.Writer, label: []const u8, words: []const []const u8, ref: []const f32, got: []const f32, n_tok: usize) !void {
+                var r_top: u32 = 0;
+                var g_top: u32 = 0;
+                for (ref[1..], 1..) |v, tid| if (v > ref[r_top]) { r_top = @intCast(tid); };
+                for (got[1..], 1..) |v, tid| if (v > got[g_top]) { g_top = @intCast(tid); };
+                var max_diff: f32 = 0.0;
+                var dot: f64 = 0.0;
+                var n1: f64 = 0.0;
+                var n2: f64 = 0.0;
+                for (ref, got) |a, b_val| {
+                    const d = @abs(a - b_val);
+                    if (d > max_diff) max_diff = d;
+                    dot += @as(f64, a) * @as(f64, b_val);
+                    n1 += @as(f64, a) * @as(f64, a);
+                    n2 += @as(f64, b_val) * @as(f64, b_val);
+                }
+                const cos = if (n1 > 0 and n2 > 0) dot / (@sqrt(n1) * @sqrt(n2)) else 0.0;
+                try w.print("[verify:{s}] tok={d} | max_diff={d:.4} | cos={d:.6} | top1 {d} vs {d} ({s}) | {s}\n", .{
+                    label, n_tok, max_diff, cos, r_top, g_top, words[g_top],
+                    if (cos > 0.999 and r_top == g_top) "PASS" else "MISMATCH",
+                });
+            }
+        };
+
+        try engine.reset();
+        engine.setUsmActive(false);
+        for (input, 0..) |id, idx| try engine.forward(id, idx + 1 == input.len);
+        const ref_logits = try alloc.dupe(f32, engine.logits);
+        defer alloc.free(ref_logits);
+
+        try engine.reset();
+        engine.setUsmActive(true);
+        for (input, 0..) |id, idx| try engine.forward(id, idx + 1 == input.len);
+        const hyb_logits = try alloc.dupe(f32, engine.logits);
+        defer alloc.free(hyb_logits);
+        try cmp.report(out, "gpu vs hybrid", engine.tokenizer.words, ref_logits, hyb_logits, input.len);
+
+        try engine.reset();
+        try engine.forwardPrefillBatch(input, true);
+        try cmp.report(out, "gpu vs batch ", engine.tokenizer.words, ref_logits, engine.logits, input.len);
+        try cmp.report(out, "hyb vs batch ", engine.tokenizer.words, hyb_logits, engine.logits, input.len);
+
+        try engine.reset();
+        try engine.forwardPrefillMacro(input, true);
+        try cmp.report(out, "gpu vs macro ", engine.tokenizer.words, ref_logits, engine.logits, input.len);
+        try cmp.report(out, "hyb vs macro ", engine.tokenizer.words, hyb_logits, engine.logits, input.len);
+
+        const d_gpu = try engine.runSingleDiag(input, false);
+        const d_hyb = try engine.runSingleDiag(input, true);
+        const cos_fn = struct {
+            fn calc(a: []const f32, b: []const f32) f64 {
+                var dot: f64 = 0; var n1: f64 = 0; var n2: f64 = 0;
+                for (a, b) |x, y| { dot += @as(f64, x) * y; n1 += @as(f64, x) * x; n2 += @as(f64, y) * y; }
+                return if (n1 > 0 and n2 > 0) dot / (@sqrt(n1) * @sqrt(n2)) else 0.0;
+            }
+        }.calc;
+        try out.print("[verify:diag] L0(GDN) hc_in={d:.6} attn={d:.6} moe_out={d:.6} | L3(QSA) hc_in={d:.6} attn={d:.6} moe_out={d:.6}\n", .{
+            cos_fn(&d_gpu.hc_in[0], &d_hyb.hc_in[0]),
+            cos_fn(&d_gpu.attn[0], &d_hyb.attn[0]),
+            cos_fn(&d_gpu.moe[0], &d_hyb.moe[0]),
+            cos_fn(&d_gpu.hc_in[1], &d_hyb.hc_in[1]),
+            cos_fn(&d_gpu.attn[1], &d_hyb.attn[1]),
+            cos_fn(&d_gpu.moe[1], &d_hyb.moe[1]),
+        });
+
+        try out.flush();
+        return;
+    }
+    if (eq(command, "serve")) {
+        try engine.preloadExperts();
+        return server.serve(io, alloc, engine, opt.port);
+    }
+    if (eq(command, "logits")) {
+        const input = try engine.tokenizer.encode(alloc, opt.prompt.?, false);
+        defer alloc.free(input);
+        try engine.reset();
+        for (input, 0..) |id, i| try engine.forward(id, i + 1 == input.len);
+        var order: [16]u32 = undefined;
+        const n = @min(opt.top, order.len);
+        for (0..n) |slot| {
+            var best: ?u32 = null;
+            for (engine.logits, 0..) |value, id| {
+                var taken = false;
+                for (order[0..slot]) |seen| taken = taken or seen == id;
+                if (!taken and (best == null or value > engine.logits[best.?])) best = @intCast(id);
+            }
+            order[slot] = best.?;
+            try out.print("TOP {d} {d:.6} [{s}]\n", .{ order[slot], engine.logits[order[slot]], engine.tokenizer.words[order[slot]] });
+        }
+        try out.flush();
+        return;
+    }
+    if (eq(command, "bench")) {
+        return bench_mod.run(io, engine, alloc, opt.prompt_tokens, opt.new_tokens orelse 128, out);
+    }
+    if (engine.all_experts_resident) try engine.preloadExperts();
+    const text = opt.prompt orelse return error.MissingPrompt;
+    const input = if (opt.raw)
+        try engine.tokenizer.encode(alloc, text, false)
+    else
+        try chat.prompt(alloc, &engine.tokenizer, &.{.{ .role = "user", .content = text }}, opt.thinking);
+    defer alloc.free(input);
+    var run_cfg: generate.SampleConfig = if (opt.thinking)
+        .{ .temperature = 0.6, .think_temperature = 0.9, .top_p = 0.95, .min_p = 0.0, .top_k = 20, .presence_penalty = 0.5, .think_budget = opt.think_budget, .start_in_think = true }
+    else
+        .{ .temperature = 0.7, .top_p = 0.80, .min_p = 0.0, .top_k = 20, .presence_penalty = 1.5 };
+    if (opt.temp) |v| {
+        run_cfg.temperature = v;
+        if (v <= 0.0 and opt.think_temp == null) run_cfg.think_temperature = null;
+    }
+    if (opt.think_temp) |v| run_cfg.think_temperature = if (v < 0.0) null else v;
+    if (opt.top_p) |v| run_cfg.top_p = v;
+    if (opt.top_k) |v| run_cfg.top_k = v;
+    if (opt.min_p) |v| run_cfg.min_p = v;
+    if (opt.presence_penalty) |v| run_cfg.presence_penalty = v;
+    const result = try generate.runEx(io, engine, alloc, input, opt.new_tokens orelse 32, run_cfg, null);
+    defer result.deinit(alloc);
+    try out.print("{s}\n", .{result.text});
+    const transitions = result.generated -| 1;
+    std.debug.print("prefill {d} tokens in {d:.3}s ({d:.2} tok/s) | decode {d} transitions in {d:.3}s ({d:.2} tok/s) | expert hits {d:.2}% | launches {d} syncs {d} | {s}\n", .{
+        result.input_tokens,                                                result.prefill_secs,
+        @as(f64, @floatFromInt(result.input_tokens)) / result.prefill_secs, transitions,
+        result.decode_secs,                                                 @as(f64, @floatFromInt(transitions)) / result.decode_secs,
+        100 * result.cache_hit_rate,                                        engine.device.launches,
+        engine.device.syncs,                                                result.reason,
+    });
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const alloc = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(alloc);
+    var stdout = std.Io.File.stdout().writer(io, &.{});
+    const out = &stdout.interface;
+    const command = if (args.len > 1) args[1] else "help";
+    if (std.mem.eql(u8, command, "probe") and args.len == 2) {
+        try gpu.probe(out);
+    } else if (std.mem.eql(u8, command, "pull")) {
+        try pullModels(io, alloc, args[2..], out);
+    } else if (std.mem.eql(u8, command, "inspect") and args.len == 4) {
+        try pack.inspect(io, alloc, args[2], args[3], out);
+    } else if (std.mem.eql(u8, command, "pack") and (args.len == 5 or (args.len == 7 and eq(args[5], "--experts")))) {
+        const emode: pack.ExpertMode = if (args.len == 7) try pack.ExpertMode.parse(args[6]) else .q4;
+        try pack.writeEx(io, alloc, args[2], args[3], args[4], emode, out);
+    } else if (std.mem.eql(u8, command, "tokenize") and args.len == 4) {
+        var file = try gguf.GgufFile.open(io, alloc, args[2]);
+        defer file.close();
+        try g.validateTrunk(&file);
+        var tokenizer = try tok.Tokenizer.init(alloc, &file);
+        defer tokenizer.deinit();
+        const ids = try tokenizer.encode(alloc, args[3], false);
+        defer alloc.free(ids);
+        try out.print("{any}\n", .{ids});
+    } else if (std.mem.eql(u8, command, "syncbench")) {
+        const opt = try Options.parse(args[2..]);
+        if (opt.model.len == 0 or opt.ple.len == 0) {
+            std.debug.print("error: syncbench requires --model <model.kestrel> --ple <ple-shard.gguf>\n", .{});
+            return error.MissingModelPath;
+        }
+        const engine = try Engine.init(io, alloc, opt.model, opt.ple, 256, opt.experts, false, false, opt.l2_ram_gb orelse 14, opt.vram_cap_mb, 0);
+        defer engine.deinit();
+        const begin = std.Io.Clock.awake.now(io);
+        for (0..500) |_| {
+            try engine.device.driver.fillZero(engine.device.driver.imm_compute, engine.gdn_state, 64);
+            try engine.device.driver.syncImm();
+        }
+        const secs = generate.seconds(io, begin);
+        try out.print("syncbench: {d:.3} ms per fill+sync\n", .{secs * 1000 / 500});
+        var x: [8192]f32 = @splat(0);
+        const y = try alloc.alloc(f32, 248320);
+        defer alloc.free(y);
+        @memset(y, 0);
+        const cases = .{
+            .{ "ffn_down", engine.layers[0].ffn.down, 8192, 256 },
+            .{ "ffn_up", engine.layers[0].ffn.up, 256, 8192 },
+            .{ "gdn_qkv", engine.layers[0].attention.gdn.qkv, 2048, 12288 },
+            .{ "gdn_out", engine.layers[0].attention.gdn.output, 4096, 2048 },
+            .{ "router", engine.layers[0].router, 2048, 256 },
+            .{ "head", engine.output, 2048, 248320 },
+        };
+        inline for (cases) |c| {
+            const m = c[1];
+            const codec: gguf.GgmlType = @fromBackingInt(@intCast(m.codec));
+            const reps = if (c[3] > 10000) 20 else 200;
+            const t0 = std.Io.Clock.awake.now(io);
+            for (0..reps) |_| try engine.device.matvec(m.memory, codec, x[0..c[2]], y[0..c[3]]);
+            const dt = generate.seconds(io, t0) * 1000 / @as(f64, @floatFromInt(reps));
+            try out.print("  {s}: {d:.3} ms, {d:.1} GB/s weights\n", .{ c[0], dt, @as(f64, @floatFromInt(@as(u64, @intCast(codec.rowBytes(c[2]))) * c[3])) / (dt * 1e6) });
+        }
+        try out.flush();
+        return;
+    } else if (std.mem.eql(u8, command, "run") or std.mem.eql(u8, command, "serve") or std.mem.eql(u8, command, "bench") or std.mem.eql(u8, command, "logits") or std.mem.eql(u8, command, "verify")) {
+        const opt = Options.parse(args[2..]) catch |err| {
+            try out.writeAll("Invalid run/serve options. Run `kestrel help` for usage.\n");
+            try out.flush();
+            return err;
+        };
+        try infer(init, command, opt, out);
+    } else {
+        try out.writeAll(
+            "kestrel — Native Intel Arc (Level Zero / Xe2) + AVX2 engine for Qwen4-35B-A3B\n\n" ++
+                "Commands:\n" ++
+                "  pull [--dir <path>] [--no-vision]               Download pre-packed model + PLE + vision into .\\models\\\n" ++
+                "  serve [--model <pack> --ple <ple>] [options]    Start OpenAI-compatible HTTP/SSE server (auto-uses .\\models\\)\n" ++
+                "  run   [--model <pack> --ple <ple>] --prompt <t> Single-shot CLI generation\n" ++
+                "  verify [--model <pack> --ple <ple>]             Verify GPU vs CPU math parity\n" ++
+                "  bench [--prompt-tokens 4096] [--tokens 128]     Standard hardware benchmark (saves to BENCHMARKS.md)\n" ++
+                "  pack <trunk.gguf> <ple.gguf> <out.kestrel> [--experts q4|q8|keep]\n" ++
+                "                                                  Pack GGUF for Xe2/ACM + Direct I/O (default MSE-refined q4)\n" ++
+                "  probe                                           List Intel Arc Level Zero devices\n" ++
+                "  syncbench --model <pack> --ple <ple>            Per-matrix bandwidth microbenchmark\n\n" ++
+                "Common Options (serve / run):\n" ++
+                "  --mmproj <mmproj-F16.gguf>   Enable GPU-accelerated 768px Vision encoder (auto-detected in .\\models\\)\n" ++
+                "  --ctx <tokens>               Context window (auto: 131072 on 10 GB B570, 262144 on 12+ GB or --kv k2v2)\n" ++
+                "  --kv <k4v2|k2v2|k4v4>        SealKV CPTC KV cache mode (default: k4v2; k2v2 saves ~690 MiB VRAM @ 256K)\n" ++
+                "  --gpu <index>                Select Intel GPU index from `kestrel probe` (default auto discrete)\n" ++
+                "  --vram-cap-mb <MiB>          WDDM VRAM cap (0 = auto-scaled to GPU VRAM)\n" ++
+                "  --l2-ram-gb <GiB>            Max RAM for L2 expert cache (auto: 16 on 10 GB, 14 on 12+ GB)\n" ++
+                "  --think-budget <tokens>      Cap thinking tokens cleanly with </think> (also per-request JSON)\n" ++
+                "  --port <port>                HTTP listen port (default 8080)\n" ++
+                "  --profile                    Print per-op decode & prefill timing\n" ++
+                "  --temp / --think-temp / --top-p / --top-k / --min-p / --presence-penalty\n" ++
+                "                               Override sampling (thinking defaults: 0.9 in <think>, 0.6 output)\n",
+        );
+        try out.flush();
+        if (!std.mem.eql(u8, command, "help") and !std.mem.eql(u8, command, "--help") and !std.mem.eql(u8, command, "-h"))
+            return error.InvalidArguments;
+    }
+    try out.flush();
+}
+test {
+    _ = @import("geometry.zig");
+    _ = @import("kvq.zig");
+    _ = @import("sealkv.zig");
+    _ = @import("pack.zig");
+    _ = @import("quant_cpu.zig");
+    _ = @import("generate.zig");
+    _ = @import("gpu.zig");
+    _ = @import("engine.zig");
+    _ = @import("tokenizer.zig");
+    _ = @import("ops.zig");
+    _ = @import("sparse.zig");
+    _ = @import("qsa.zig");
+    _ = @import("expert_cache.zig");
+}

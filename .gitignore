@@ -1,0 +1,11 @@
+.zig-cache/
+zig-out/
+models/
+*.gguf
+*.kestrel
+*.zeqwen
+*.safetensors
+*.bin
+*.exe
+*.spv
+*.log

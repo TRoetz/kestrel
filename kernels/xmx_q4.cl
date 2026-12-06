@@ -1,0 +1,747 @@
+LINEAR_ROW(linear_q4xe2_m1_sg16, dot_q4xe2_row)
+
+SG16 kernel void linear_q4xe2_m2_sg16(global const uchar* W, global const ActQ8_32* Xq, global float* Y,
+                                      int N, int K, ulong row_bytes) {
+    __local ActQ8_32 x_slm[64];
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    const int nb = K >> 5;
+    const bool use_slm = (nb <= 64);
+    if (use_slm) {
+        for (int b = lid; b < nb; b += lsz) x_slm[b] = Xq[b];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const int nsg = lsz >> 4;
+    const int sg = lid >> 4, lane = lid & 15;
+    const int r = ((int)get_group_id(0) * nsg + sg) * 2;
+    if (r >= N) return;
+    const bool second = (r + 1 < N);
+    global const uchar* wa = W + (ulong)r * row_bytes;
+    global const uchar* wb = wa + row_bytes;
+    global const uint4* qsa = (global const uint4*)wa;
+    global const half* sca = (global const half*)(wa + (ulong)(K >> 1));
+    global const uint4* qsb = (global const uint4*)wb;
+    global const half* scb = (global const half*)(wb + (ulong)(K >> 1));
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int b = lane; b < nb; b += 16) {
+        const ActQ8_32 x = use_slm ? x_slm[b] : Xq[b];
+        const uint4 qa = qsa[b];
+        const float da = (float)sca[b];
+        int ia = __builtin_IB_dp4a_ss(0, (int)(qa.s0 & 0x0F0F0F0Fu), x.q[0]);
+        ia = __builtin_IB_dp4a_ss(ia, (int)(qa.s1 & 0x0F0F0F0Fu), x.q[1]);
+        ia = __builtin_IB_dp4a_ss(ia, (int)(qa.s2 & 0x0F0F0F0Fu), x.q[2]);
+        ia = __builtin_IB_dp4a_ss(ia, (int)(qa.s3 & 0x0F0F0F0Fu), x.q[3]);
+        ia = __builtin_IB_dp4a_ss(ia, (int)((qa.s0 >> 4) & 0x0F0F0F0Fu), x.q[4]);
+        ia = __builtin_IB_dp4a_ss(ia, (int)((qa.s1 >> 4) & 0x0F0F0F0Fu), x.q[5]);
+        ia = __builtin_IB_dp4a_ss(ia, (int)((qa.s2 >> 4) & 0x0F0F0F0Fu), x.q[6]);
+        ia = __builtin_IB_dp4a_ss(ia, (int)((qa.s3 >> 4) & 0x0F0F0F0Fu), x.q[7]);
+        acc0 += da * ((float)ia * x.d - 8.0f * x.s);
+        if (second) {
+            const uint4 qb = qsb[b];
+            const float db = (float)scb[b];
+            int ib = __builtin_IB_dp4a_ss(0, (int)(qb.s0 & 0x0F0F0F0Fu), x.q[0]);
+            ib = __builtin_IB_dp4a_ss(ib, (int)(qb.s1 & 0x0F0F0F0Fu), x.q[1]);
+            ib = __builtin_IB_dp4a_ss(ib, (int)(qb.s2 & 0x0F0F0F0Fu), x.q[2]);
+            ib = __builtin_IB_dp4a_ss(ib, (int)(qb.s3 & 0x0F0F0F0Fu), x.q[3]);
+            ib = __builtin_IB_dp4a_ss(ib, (int)((qb.s0 >> 4) & 0x0F0F0F0Fu), x.q[4]);
+            ib = __builtin_IB_dp4a_ss(ib, (int)((qb.s1 >> 4) & 0x0F0F0F0Fu), x.q[5]);
+            ib = __builtin_IB_dp4a_ss(ib, (int)((qb.s2 >> 4) & 0x0F0F0F0Fu), x.q[6]);
+            ib = __builtin_IB_dp4a_ss(ib, (int)((qb.s3 >> 4) & 0x0F0F0F0Fu), x.q[7]);
+            acc1 += db * ((float)ib * x.d - 8.0f * x.s);
+        }
+    }
+    acc0 = sub_group_reduce_add(acc0);
+    acc1 = sub_group_reduce_add(acc1);
+    if (lane == 0) {
+        Y[r] = acc0;
+        if (second) Y[r + 1] = acc1;
+    }
+}
+
+SG16 kernel void linear_q4xe2_splitk4_sg16(global const uchar* W, global const ActQ8_32* Xq, global float* partial,
+                                           int N, int K, ulong row_bytes) {
+    const int nsg = (int)get_local_size(0) >> 4;
+    const int sg = (int)get_local_id(0) >> 4, lane = (int)get_local_id(0) & 15;
+    const int r = (int)get_group_id(0) * nsg + sg;
+    const int sp = (int)get_group_id(1);
+    if (r >= N) return;
+    const int nb = K >> 5;
+    const int b0 = (nb * sp) >> 2, b1 = (nb * (sp + 1)) >> 2;
+    global const uchar* row = W + (ulong)r * row_bytes;
+    global const uint4* qs = (global const uint4*)row;
+    global const half* sc = (global const half*)(row + (ulong)(K >> 1));
+    float acc = 0.0f;
+    for (int b = b0 + lane; b < b1; b += 16) {
+        const uint4 q = qs[b];
+        const float dw = (float)sc[b];
+        global const ActQ8_32* xp = Xq + b;
+        int id = __builtin_IB_dp4a_ss(0, (int)(q.s0 & 0x0F0F0F0Fu), xp->q[0]);
+        id = __builtin_IB_dp4a_ss(id, (int)(q.s1 & 0x0F0F0F0Fu), xp->q[1]);
+        id = __builtin_IB_dp4a_ss(id, (int)(q.s2 & 0x0F0F0F0Fu), xp->q[2]);
+        id = __builtin_IB_dp4a_ss(id, (int)(q.s3 & 0x0F0F0F0Fu), xp->q[3]);
+        id = __builtin_IB_dp4a_ss(id, (int)((q.s0 >> 4) & 0x0F0F0F0Fu), xp->q[4]);
+        id = __builtin_IB_dp4a_ss(id, (int)((q.s1 >> 4) & 0x0F0F0F0Fu), xp->q[5]);
+        id = __builtin_IB_dp4a_ss(id, (int)((q.s2 >> 4) & 0x0F0F0F0Fu), xp->q[6]);
+        id = __builtin_IB_dp4a_ss(id, (int)((q.s3 >> 4) & 0x0F0F0F0Fu), xp->q[7]);
+        acc += dw * ((float)id * xp->d - 8.0f * xp->s);
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) partial[(ulong)sp * N + r] = acc;
+}
+
+SG16 kernel void gemm_q4xe2_m16_sg16(global const uchar* W, global const ActQ8_32* Xq, global float* Y,
+                                     int M, int N, int K, ulong row_bytes) {
+    const int nsg = (int)get_local_size(0) >> 4;
+    const int sg = (int)get_local_id(0) >> 4, lane = (int)get_local_id(0) & 15;
+    const int r = (int)get_group_id(0) * nsg + sg;
+    const int m0 = (int)get_group_id(1) * 16;
+    if (r >= N || m0 >= M) return;
+    const int nb = K >> 5;
+    global const uchar* row = W + (ulong)r * row_bytes;
+    global const uint4* qs = (global const uint4*)row;
+    global const half* sc = (global const half*)(row + (ulong)(K >> 1));
+    float acc[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    const int m_cnt = min(16, M - m0);
+    for (int b = lane; b < nb; b += 16) {
+        const uint4 q = qs[b];
+        const float dw = (float)sc[b];
+        const int l0 = (int)(q.s0 & 0x0F0F0F0Fu), l1 = (int)(q.s1 & 0x0F0F0F0Fu);
+        const int l2 = (int)(q.s2 & 0x0F0F0F0Fu), l3 = (int)(q.s3 & 0x0F0F0F0Fu);
+        const int h0 = (int)((q.s0 >> 4) & 0x0F0F0F0Fu), h1 = (int)((q.s1 >> 4) & 0x0F0F0F0Fu);
+        const int h2 = (int)((q.s2 >> 4) & 0x0F0F0F0Fu), h3 = (int)((q.s3 >> 4) & 0x0F0F0F0Fu);
+        for (int t = 0; t < m_cnt; ++t) {
+            global const ActQ8_32* xp = Xq + (ulong)(m0 + t) * nb + b;
+            int id = __builtin_IB_dp4a_ss(0, l0, xp->q[0]);
+            id = __builtin_IB_dp4a_ss(id, l1, xp->q[1]);
+            id = __builtin_IB_dp4a_ss(id, l2, xp->q[2]);
+            id = __builtin_IB_dp4a_ss(id, l3, xp->q[3]);
+            id = __builtin_IB_dp4a_ss(id, h0, xp->q[4]);
+            id = __builtin_IB_dp4a_ss(id, h1, xp->q[5]);
+            id = __builtin_IB_dp4a_ss(id, h2, xp->q[6]);
+            id = __builtin_IB_dp4a_ss(id, h3, xp->q[7]);
+            acc[t] += dw * ((float)id * xp->d - 8.0f * xp->s);
+        }
+    }
+    for (int t = 0; t < m_cnt; ++t) {
+        const float s = sub_group_reduce_add(acc[t]);
+        if (lane == 0) Y[(ulong)(m0 + t) * N + r] = s;
+    }
+}
+
+SG16 kernel void moe_gu_q4xe2_m16_sg16(
+    global const Expert* expert_ptr,
+    global const ActQ8_32* Xq,
+    global const int* tok_ids,
+    int n_tok,
+    global float* hidden_out)
+{
+    const int nsg = (int)get_local_size(0) >> 4;
+    const int sg = (int)get_local_id(0) >> 4, lane = (int)get_local_id(0) & 15;
+    const int row = (int)get_group_id(0) * nsg + sg;
+    const int t0 = (int)get_group_id(1) * 16;
+    if (row >= 512 || t0 >= n_tok) return;
+    const Expert e = expert_ptr[0];
+    const int t_cnt = min(16, n_tok - t0);
+    global const ActQ8_32* xptrs[16];
+    for (int t = 0; t < t_cnt; ++t) xptrs[t] = Xq + (ulong)tok_ids[t0 + t] * 64;
+    global const uchar* wg = (global const uchar*)e.gate.address + (ulong)row * e.gate.stride;
+    global const uchar* wu = (global const uchar*)e.up.address + (ulong)row * e.up.stride;
+    global const uint4* qsg = (global const uint4*)wg;
+    global const half* scg = (global const half*)(wg + 1024);
+    global const uint4* qsu = (global const uint4*)wu;
+    global const half* scu = (global const half*)(wu + 1024);
+    float ag[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    float au[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    for (int b = lane; b < 64; b += 16) {
+        const uint4 qg = qsg[b]; const float dg = (float)scg[b];
+        const int gl0 = (int)(qg.s0 & 0x0F0F0F0Fu), gl1 = (int)(qg.s1 & 0x0F0F0F0Fu);
+        const int gl2 = (int)(qg.s2 & 0x0F0F0F0Fu), gl3 = (int)(qg.s3 & 0x0F0F0F0Fu);
+        const int gh0 = (int)((qg.s0 >> 4) & 0x0F0F0F0Fu), gh1 = (int)((qg.s1 >> 4) & 0x0F0F0F0Fu);
+        const int gh2 = (int)((qg.s2 >> 4) & 0x0F0F0F0Fu), gh3 = (int)((qg.s3 >> 4) & 0x0F0F0F0Fu);
+        const uint4 qu = qsu[b]; const float du = (float)scu[b];
+        const int ul0 = (int)(qu.s0 & 0x0F0F0F0Fu), ul1 = (int)(qu.s1 & 0x0F0F0F0Fu);
+        const int ul2 = (int)(qu.s2 & 0x0F0F0F0Fu), ul3 = (int)(qu.s3 & 0x0F0F0F0Fu);
+        const int uh0 = (int)((qu.s0 >> 4) & 0x0F0F0F0Fu), uh1 = (int)((qu.s1 >> 4) & 0x0F0F0F0Fu);
+        const int uh2 = (int)((qu.s2 >> 4) & 0x0F0F0F0Fu), uh3 = (int)((qu.s3 >> 4) & 0x0F0F0F0Fu);
+        for (int t = 0; t < t_cnt; ++t) {
+            global const ActQ8_32* xp = xptrs[t] + b;
+            const int x0 = xp->q[0], x1 = xp->q[1], x2 = xp->q[2], x3 = xp->q[3];
+            const int x4 = xp->q[4], x5 = xp->q[5], x6 = xp->q[6], x7 = xp->q[7];
+            const float xd = xp->d, xs8 = 8.0f * xp->s;
+            int ig = __builtin_IB_dp4a_ss(0, gl0, x0);
+            ig = __builtin_IB_dp4a_ss(ig, gl1, x1);
+            ig = __builtin_IB_dp4a_ss(ig, gl2, x2);
+            ig = __builtin_IB_dp4a_ss(ig, gl3, x3);
+            ig = __builtin_IB_dp4a_ss(ig, gh0, x4);
+            ig = __builtin_IB_dp4a_ss(ig, gh1, x5);
+            ig = __builtin_IB_dp4a_ss(ig, gh2, x6);
+            ig = __builtin_IB_dp4a_ss(ig, gh3, x7);
+            ag[t] += dg * ((float)ig * xd - xs8);
+            int iu = __builtin_IB_dp4a_ss(0, ul0, x0);
+            iu = __builtin_IB_dp4a_ss(iu, ul1, x1);
+            iu = __builtin_IB_dp4a_ss(iu, ul2, x2);
+            iu = __builtin_IB_dp4a_ss(iu, ul3, x3);
+            iu = __builtin_IB_dp4a_ss(iu, uh0, x4);
+            iu = __builtin_IB_dp4a_ss(iu, uh1, x5);
+            iu = __builtin_IB_dp4a_ss(iu, uh2, x6);
+            iu = __builtin_IB_dp4a_ss(iu, uh3, x7);
+            au[t] += du * ((float)iu * xd - xs8);
+        }
+    }
+    for (int t = 0; t < t_cnt; ++t) {
+        const float g = sub_group_reduce_add(ag[t]);
+        const float u = sub_group_reduce_add(au[t]);
+        if (lane == 0) hidden_out[(ulong)(t0 + t) * 512 + row] = g * u / (1.0f + exp(-g));
+    }
+}
+
+SG16 kernel void moe_dn_q4xe2_m16_sg16(
+    global const Expert* expert_ptr,
+    global const ActQ8_32* Hq,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    int n_tok,
+    global float* batch_out)
+{
+    const int nsg = (int)get_local_size(0) >> 4;
+    const int sg = (int)get_local_id(0) >> 4, lane = (int)get_local_id(0) & 15;
+    const int row = (int)get_group_id(0) * nsg + sg;
+    const int t0 = (int)get_group_id(1) * 16;
+    if (row >= 2048 || t0 >= n_tok) return;
+    const Expert e = expert_ptr[0];
+    const int t_cnt = min(16, n_tok - t0);
+    global const uchar* wd = (global const uchar*)e.down.address + (ulong)row * e.down.stride;
+    global const uint4* qs = (global const uint4*)wd;
+    global const half* sc = (global const half*)(wd + 256);
+    const uint4 q = qs[lane];
+    const float dw = (float)sc[lane];
+    const int l0 = (int)(q.s0 & 0x0F0F0F0Fu), l1 = (int)(q.s1 & 0x0F0F0F0Fu);
+    const int l2 = (int)(q.s2 & 0x0F0F0F0Fu), l3 = (int)(q.s3 & 0x0F0F0F0Fu);
+    const int h0 = (int)((q.s0 >> 4) & 0x0F0F0F0Fu), h1 = (int)((q.s1 >> 4) & 0x0F0F0F0Fu);
+    const int h2 = (int)((q.s2 >> 4) & 0x0F0F0F0Fu), h3 = (int)((q.s3 >> 4) & 0x0F0F0F0Fu);
+    for (int t = 0; t < t_cnt; ++t) {
+        global const ActQ8_32* xp = Hq + (ulong)(t0 + t) * 16 + lane;
+        int id = __builtin_IB_dp4a_ss(0, l0, xp->q[0]);
+        id = __builtin_IB_dp4a_ss(id, l1, xp->q[1]);
+        id = __builtin_IB_dp4a_ss(id, l2, xp->q[2]);
+        id = __builtin_IB_dp4a_ss(id, l3, xp->q[3]);
+        id = __builtin_IB_dp4a_ss(id, h0, xp->q[4]);
+        id = __builtin_IB_dp4a_ss(id, h1, xp->q[5]);
+        id = __builtin_IB_dp4a_ss(id, h2, xp->q[6]);
+        id = __builtin_IB_dp4a_ss(id, h3, xp->q[7]);
+        const float y = sub_group_reduce_add(dw * ((float)id * xp->d - 8.0f * xp->s));
+        if (lane == 0) batch_out[(ulong)tok_ids[t0 + t] * 2048 + row] += y * tok_weights[t0 + t];
+    }
+}
+
+XMX_SG kernel void gemm_q4xe2_xmx_sg16(global const uchar* W, global const ActQ8_32* Xq, global float* Y,
+                                     int M, int N, int K, ulong row_bytes) {
+    __local ActQ8_32 x_slm[16][4];
+    const int lid = (int)get_local_id(0);
+    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int r0 = ((int)get_group_id(0) * nsg + sg) * XMX_SG_WIDTH;
+    const int r = r0 + lane;
+    const int m0 = (int)get_group_id(1) * 16;
+    const bool valid_r = (r < N);
+    const int nb = K >> 5;
+    const int m_cnt = min(16, M - m0);
+    const int m_cnt0 = min(8, m_cnt);
+    const int m_cnt1 = max(0, m_cnt - 8);
+    global const uchar* row = W + (ulong)(valid_r ? r : (N - 1)) * row_bytes;
+    global const uint4* qs = (global const uint4*)row;
+    global const half* sc = (global const half*)(row + (ulong)(K >> 1));
+
+    float8 acc0 = (float8)(0.0f);
+    float8 acc1 = (float8)(0.0f);
+
+    for (int b0 = 0; b0 < nb; b0 += 4) {
+        const int b_cnt = min(4, nb - b0);
+
+        if (b_cnt == 4) {
+            if (lid < (m_cnt << 2)) {
+                const int ti = lid >> 2;
+                const int bi = lid & 3;
+                x_slm[ti][bi] = Xq[(ulong)(m0 + ti) * nb + (b0 + bi)];
+            }
+        } else if (lid < m_cnt * b_cnt) {
+            const int ti = lid / b_cnt;
+            const int bi = lid - ti * b_cnt;
+            x_slm[ti][bi] = Xq[(ulong)(m0 + ti) * nb + (b0 + bi)];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (r0 < N && m0 < M) {
+            for (int bi = 0; bi < b_cnt; ++bi) {
+                const int b = b0 + bi;
+                const uint4 q = qs[b];
+                const float dw = (float)sc[b];
+                const int8 b_mat = (int8)(
+                    (int)(q.s0 & 0x0F0F0F0Fu), (int)(q.s1 & 0x0F0F0F0Fu),
+                    (int)(q.s2 & 0x0F0F0F0Fu), (int)(q.s3 & 0x0F0F0F0Fu),
+                    (int)((q.s0 >> 4) & 0x0F0F0F0Fu), (int)((q.s1 >> 4) & 0x0F0F0F0Fu),
+                    (int)((q.s2 >> 4) & 0x0F0F0F0Fu), (int)((q.s3 >> 4) & 0x0F0F0F0Fu)
+                );
+                XMX_A_TYPE a0 = (XMX_A_TYPE)(0);
+                float8 xd0 = (float8)(0.0f), xs0 = (float8)(0.0f);
+                #define LOAD_S0(IDX, FIELD) if (IDX < m_cnt0) {                     a0.FIELD = ((__local const XMX_A_ELEM*)(x_slm[IDX][bi].q))[lane];                     xd0.FIELD = x_slm[IDX][bi].d; xs0.FIELD = 8.0f * x_slm[IDX][bi].s;                 }
+                LOAD_S0(0, s0) LOAD_S0(1, s1) LOAD_S0(2, s2) LOAD_S0(3, s3)
+                LOAD_S0(4, s4) LOAD_S0(5, s5) LOAD_S0(6, s6) LOAD_S0(7, s7)
+                #undef LOAD_S0
+                const int8 d0 = intel_sub_group_i8_i8_matrix_mad_k32(a0, b_mat, (int8)(0));
+                acc0 += dw * (convert_float8(d0) * xd0 - xs0);
+
+                if (m_cnt1 > 0) {
+                    XMX_A_TYPE a1 = (XMX_A_TYPE)(0);
+                    float8 xd1 = (float8)(0.0f), xs1 = (float8)(0.0f);
+                    #define LOAD_S1(IDX, FIELD) if (IDX < m_cnt1) {                         a1.FIELD = ((__local const XMX_A_ELEM*)(x_slm[8 + IDX][bi].q))[lane];                         xd1.FIELD = x_slm[8 + IDX][bi].d; xs1.FIELD = 8.0f * x_slm[8 + IDX][bi].s;                     }
+                    LOAD_S1(0, s0) LOAD_S1(1, s1) LOAD_S1(2, s2) LOAD_S1(3, s3)
+                    LOAD_S1(4, s4) LOAD_S1(5, s5) LOAD_S1(6, s6) LOAD_S1(7, s7)
+                    #undef LOAD_S1
+                    const int8 d1 = intel_sub_group_i8_i8_matrix_mad_k32(a1, b_mat, (int8)(0));
+                    acc1 += dw * (convert_float8(d1) * xd1 - xs1);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (valid_r && m0 < M) {
+        if (0 < m_cnt0) Y[(ulong)(m0 + 0) * N + r] = acc0.s0;
+        if (1 < m_cnt0) Y[(ulong)(m0 + 1) * N + r] = acc0.s1;
+        if (2 < m_cnt0) Y[(ulong)(m0 + 2) * N + r] = acc0.s2;
+        if (3 < m_cnt0) Y[(ulong)(m0 + 3) * N + r] = acc0.s3;
+        if (4 < m_cnt0) Y[(ulong)(m0 + 4) * N + r] = acc0.s4;
+        if (5 < m_cnt0) Y[(ulong)(m0 + 5) * N + r] = acc0.s5;
+        if (6 < m_cnt0) Y[(ulong)(m0 + 6) * N + r] = acc0.s6;
+        if (7 < m_cnt0) Y[(ulong)(m0 + 7) * N + r] = acc0.s7;
+        if (0 < m_cnt1) Y[(ulong)(m0 + 8) * N + r] = acc1.s0;
+        if (1 < m_cnt1) Y[(ulong)(m0 + 9) * N + r] = acc1.s1;
+        if (2 < m_cnt1) Y[(ulong)(m0 + 10) * N + r] = acc1.s2;
+        if (3 < m_cnt1) Y[(ulong)(m0 + 11) * N + r] = acc1.s3;
+        if (4 < m_cnt1) Y[(ulong)(m0 + 12) * N + r] = acc1.s4;
+        if (5 < m_cnt1) Y[(ulong)(m0 + 13) * N + r] = acc1.s5;
+        if (6 < m_cnt1) Y[(ulong)(m0 + 14) * N + r] = acc1.s6;
+        if (7 < m_cnt1) Y[(ulong)(m0 + 15) * N + r] = acc1.s7;
+    }
+}
+
+XMX_SG kernel void moe_gu_q4xe2_xmx_sg16(
+    global const Expert* expert_ptr,
+    global const ActQ8_32* Xq,
+    global const int* tok_ids,
+    int n_tok,
+    global float* hidden_out)
+{
+    __local ActQ8_32 x_slm[32][4];
+    __local int tids_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int r = ((int)get_group_id(0) * nsg + sg) * XMX_SG_WIDTH + lane;
+    const int t0 = (int)get_group_id(1) * 32;
+    const int t_cnt = min(32, n_tok - t0);
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[t0 + lid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const bool valid = (r < 512 && t0 < n_tok);
+    const Expert e = expert_ptr[0];
+    global const uchar* wg = (global const uchar*)e.gate.address + (ulong)(valid ? r : 0) * e.gate.stride;
+    global const uchar* wu = (global const uchar*)e.up.address + (ulong)(valid ? r : 0) * e.up.stride;
+    global const uint4* qsg = (global const uint4*)wg;
+    global const half* scg = (global const half*)(wg + 1024);
+    global const uint4* qsu = (global const uint4*)wu;
+    global const half* scu = (global const half*)(wu + 1024);
+
+    float8 ag0 = (float8)(0.0f), au0 = (float8)(0.0f);
+    float8 ag1 = (float8)(0.0f), au1 = (float8)(0.0f);
+    float8 ag2 = (float8)(0.0f), au2 = (float8)(0.0f);
+    float8 ag3 = (float8)(0.0f), au3 = (float8)(0.0f);
+
+    #define LOAD_Q4_A(BASE, BI, CNT, AV, XDV, XSV) \
+        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = x_slm[(BASE)+0][BI].d; XSV.s0 = 8.0f * x_slm[(BASE)+0][BI].s; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = x_slm[(BASE)+1][BI].d; XSV.s1 = 8.0f * x_slm[(BASE)+1][BI].s; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = x_slm[(BASE)+2][BI].d; XSV.s2 = 8.0f * x_slm[(BASE)+2][BI].s; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = x_slm[(BASE)+3][BI].d; XSV.s3 = 8.0f * x_slm[(BASE)+3][BI].s; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = x_slm[(BASE)+4][BI].d; XSV.s4 = 8.0f * x_slm[(BASE)+4][BI].s; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = x_slm[(BASE)+5][BI].d; XSV.s5 = 8.0f * x_slm[(BASE)+5][BI].s; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = x_slm[(BASE)+6][BI].d; XSV.s6 = 8.0f * x_slm[(BASE)+6][BI].s; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = x_slm[(BASE)+7][BI].d; XSV.s7 = 8.0f * x_slm[(BASE)+7][BI].s; }
+
+    for (int b0 = 0; b0 < 64; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            x_slm[lid >> 2][lid & 3] = Xq[(ulong)tids_slm[lid >> 2] * 64 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (valid) {
+            for (int bi = 0; bi < 4; ++bi) {
+                const int b = b0 + bi;
+                const uint4 qg = qsg[b]; const float dg_s = (float)scg[b];
+                const int8 bg = (int8)(
+                    (int)(qg.s0 & 0x0F0F0F0Fu), (int)(qg.s1 & 0x0F0F0F0Fu),
+                    (int)(qg.s2 & 0x0F0F0F0Fu), (int)(qg.s3 & 0x0F0F0F0Fu),
+                    (int)((qg.s0 >> 4) & 0x0F0F0F0Fu), (int)((qg.s1 >> 4) & 0x0F0F0F0Fu),
+                    (int)((qg.s2 >> 4) & 0x0F0F0F0Fu), (int)((qg.s3 >> 4) & 0x0F0F0F0Fu)
+                );
+                const uint4 qu = qsu[b]; const float du_s = (float)scu[b];
+                const int8 bu = (int8)(
+                    (int)(qu.s0 & 0x0F0F0F0Fu), (int)(qu.s1 & 0x0F0F0F0Fu),
+                    (int)(qu.s2 & 0x0F0F0F0Fu), (int)(qu.s3 & 0x0F0F0F0Fu),
+                    (int)((qu.s0 >> 4) & 0x0F0F0F0Fu), (int)((qu.s1 >> 4) & 0x0F0F0F0Fu),
+                    (int)((qu.s2 >> 4) & 0x0F0F0F0Fu), (int)((qu.s3 >> 4) & 0x0F0F0F0Fu)
+                );
+                LOAD_Q4_A(0, bi, t_cnt0, a0, xd0, xs0)
+                ag0 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bg, (int8)(0))) * xd0 - xs0);
+                au0 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bu, (int8)(0))) * xd0 - xs0);
+                if (t_cnt1 > 0) {
+                    LOAD_Q4_A(8, bi, t_cnt1, a1, xd1, xs1)
+                    ag1 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bg, (int8)(0))) * xd1 - xs1);
+                    au1 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bu, (int8)(0))) * xd1 - xs1);
+                }
+                if (t_cnt2 > 0) {
+                    LOAD_Q4_A(16, bi, t_cnt2, a2, xd2, xs2)
+                    ag2 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bg, (int8)(0))) * xd2 - xs2);
+                    au2 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bu, (int8)(0))) * xd2 - xs2);
+                }
+                if (t_cnt3 > 0) {
+                    LOAD_Q4_A(24, bi, t_cnt3, a3, xd3, xs3)
+                    ag3 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bg, (int8)(0))) * xd3 - xs3);
+                    au3 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bu, (int8)(0))) * xd3 - xs3);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LOAD_Q4_A
+    if (valid) {
+        #define STORE_H8(BASE, CNT, AG, AU) { \
+            const float8 o = (AG) * (AU) / (1.0f + exp(-(AG))); \
+            if (0 < (CNT)) hidden_out[(ulong)((BASE) + 0) * 512 + r] = o.s0; \
+            if (1 < (CNT)) hidden_out[(ulong)((BASE) + 1) * 512 + r] = o.s1; \
+            if (2 < (CNT)) hidden_out[(ulong)((BASE) + 2) * 512 + r] = o.s2; \
+            if (3 < (CNT)) hidden_out[(ulong)((BASE) + 3) * 512 + r] = o.s3; \
+            if (4 < (CNT)) hidden_out[(ulong)((BASE) + 4) * 512 + r] = o.s4; \
+            if (5 < (CNT)) hidden_out[(ulong)((BASE) + 5) * 512 + r] = o.s5; \
+            if (6 < (CNT)) hidden_out[(ulong)((BASE) + 6) * 512 + r] = o.s6; \
+            if (7 < (CNT)) hidden_out[(ulong)((BASE) + 7) * 512 + r] = o.s7; \
+        }
+        STORE_H8(t0 + 0, t_cnt0, ag0, au0)
+        if (t_cnt1 > 0) STORE_H8(t0 + 8,  t_cnt1, ag1, au1)
+        if (t_cnt2 > 0) STORE_H8(t0 + 16, t_cnt2, ag2, au2)
+        if (t_cnt3 > 0) STORE_H8(t0 + 24, t_cnt3, ag3, au3)
+        #undef STORE_H8
+    }
+}
+
+XMX_SG kernel void moe_dn_q4xe2_xmx_sg16(
+    global const Expert* expert_ptr,
+    global const ActQ8_32* Hq,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    int n_tok,
+    global float* batch_out)
+{
+    __local ActQ8_32 h_slm[32][4];
+    const int lid = (int)get_local_id(0);
+    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
+    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
+    const int r = ((int)get_group_id(0) * nsg + sg) * XMX_SG_WIDTH + lane;
+    const int t0 = (int)get_group_id(1) * 32;
+    const int t_cnt = min(32, n_tok - t0);
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    const bool valid = (r < 2048 && t0 < n_tok);
+    const Expert e = expert_ptr[0];
+
+    global const uchar* wd = (global const uchar*)e.down.address + (ulong)(valid ? r : 0) * e.down.stride;
+    global const uint4* qs = (global const uint4*)wd;
+    global const half* sc = (global const half*)(wd + 256);
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+
+    #define LOAD_H4_A(BASE, BI, CNT, AV, XDV, XSV) \
+        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = h_slm[(BASE)+0][BI].d; XSV.s0 = 8.0f * h_slm[(BASE)+0][BI].s; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = h_slm[(BASE)+1][BI].d; XSV.s1 = 8.0f * h_slm[(BASE)+1][BI].s; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = h_slm[(BASE)+2][BI].d; XSV.s2 = 8.0f * h_slm[(BASE)+2][BI].s; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = h_slm[(BASE)+3][BI].d; XSV.s3 = 8.0f * h_slm[(BASE)+3][BI].s; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = h_slm[(BASE)+4][BI].d; XSV.s4 = 8.0f * h_slm[(BASE)+4][BI].s; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = h_slm[(BASE)+5][BI].d; XSV.s5 = 8.0f * h_slm[(BASE)+5][BI].s; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = h_slm[(BASE)+6][BI].d; XSV.s6 = 8.0f * h_slm[(BASE)+6][BI].s; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = h_slm[(BASE)+7][BI].d; XSV.s7 = 8.0f * h_slm[(BASE)+7][BI].s; }
+
+    for (int b0 = 0; b0 < 16; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            h_slm[lid >> 2][lid & 3] = Hq[(ulong)(t0 + (lid >> 2)) * 16 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (valid) {
+            for (int bi = 0; bi < 4; ++bi) {
+                const int b = b0 + bi;
+                const uint4 q = qs[b]; const float ds = (float)sc[b];
+                const int8 b_mat = (int8)(
+                    (int)(q.s0 & 0x0F0F0F0Fu), (int)(q.s1 & 0x0F0F0F0Fu),
+                    (int)(q.s2 & 0x0F0F0F0Fu), (int)(q.s3 & 0x0F0F0F0Fu),
+                    (int)((q.s0 >> 4) & 0x0F0F0F0Fu), (int)((q.s1 >> 4) & 0x0F0F0F0Fu),
+                    (int)((q.s2 >> 4) & 0x0F0F0F0Fu), (int)((q.s3 >> 4) & 0x0F0F0F0Fu)
+                );
+                LOAD_H4_A(0, bi, t_cnt0, a0, xd0, xs0)
+                acc0 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, b_mat, (int8)(0))) * xd0 - xs0);
+                if (t_cnt1 > 0) {
+                    LOAD_H4_A(8, bi, t_cnt1, a1, xd1, xs1)
+                    acc1 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, b_mat, (int8)(0))) * xd1 - xs1);
+                }
+                if (t_cnt2 > 0) {
+                    LOAD_H4_A(16, bi, t_cnt2, a2, xd2, xs2)
+                    acc2 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, b_mat, (int8)(0))) * xd2 - xs2);
+                }
+                if (t_cnt3 > 0) {
+                    LOAD_H4_A(24, bi, t_cnt3, a3, xd3, xs3)
+                    acc3 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, b_mat, (int8)(0))) * xd3 - xs3);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LOAD_H4_A
+    if (valid) {
+        #define ACCUM_D8(BASE, CNT, ACC) { \
+            if (0 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 0] * 2048 + r] += (ACC).s0 * tok_weights[(BASE) + 0]; \
+            if (1 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 1] * 2048 + r] += (ACC).s1 * tok_weights[(BASE) + 1]; \
+            if (2 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 2] * 2048 + r] += (ACC).s2 * tok_weights[(BASE) + 2]; \
+            if (3 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 3] * 2048 + r] += (ACC).s3 * tok_weights[(BASE) + 3]; \
+            if (4 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 4] * 2048 + r] += (ACC).s4 * tok_weights[(BASE) + 4]; \
+            if (5 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 5] * 2048 + r] += (ACC).s5 * tok_weights[(BASE) + 5]; \
+            if (6 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 6] * 2048 + r] += (ACC).s6 * tok_weights[(BASE) + 6]; \
+            if (7 < (CNT)) batch_out[(ulong)tok_ids[(BASE) + 7] * 2048 + r] += (ACC).s7 * tok_weights[(BASE) + 7]; \
+        }
+        ACCUM_D8(t0 + 0, t_cnt0, acc0)
+        if (t_cnt1 > 0) ACCUM_D8(t0 + 8,  t_cnt1, acc1)
+        if (t_cnt2 > 0) ACCUM_D8(t0 + 16, t_cnt2, acc2)
+        if (t_cnt3 > 0) ACCUM_D8(t0 + 24, t_cnt3, acc3)
+        #undef ACCUM_D8
+    }
+}
+
+#ifndef KESTREL_ARCH_ACM
+// Batched + Fused-Q8 MoE Gate+Up XMX kernel: processes ALL experts in a burst (or all resident experts)
+// in ONE launch and quantizes SiLU(gate)*up directly from SLM into Hq (0 moe_hidden VRAM traffic, 0 quant launches!).
+// Task layout (uint4): x=expert_id, y=tok_off, z=t_cnt (1..32), w=hq_off (token index into Hq).
+SG16 kernel void moe_gu_q4xe2_batch_q8_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Xq,
+    global const int* tok_ids,
+    global const uint4* tasks,
+    global ActQ8_32* Hq)
+{
+    __local ActQ8_32 x_slm[32][4];
+    __local float h_slm[32][128];
+    __local int tids_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int c = (sg << 4) | lane; // 0..127
+    const int r = ((int)get_group_id(0) << 7) + c;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = (int)tk.z;
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const Expert e = experts[tk.x];
+    global const uchar* wg = (global const uchar*)e.gate.address + (ulong)r * e.gate.stride;
+    global const uchar* wu = (global const uchar*)e.up.address + (ulong)r * e.up.stride;
+    global const uint4* qsg = (global const uint4*)wg;
+    global const half* scg = (global const half*)(wg + 1024);
+    global const uint4* qsu = (global const uint4*)wu;
+    global const half* scu = (global const half*)(wu + 1024);
+
+    float8 ag0 = (float8)(0.0f), au0 = (float8)(0.0f);
+    float8 ag1 = (float8)(0.0f), au1 = (float8)(0.0f);
+    float8 ag2 = (float8)(0.0f), au2 = (float8)(0.0f);
+    float8 ag3 = (float8)(0.0f), au3 = (float8)(0.0f);
+
+    #define LD_BQ4_A(BASE, BI, CNT, AV, XDV, XSV) \
+        short8 AV = (short8)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const short*)(x_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = x_slm[(BASE)+0][BI].d; XSV.s0 = 8.0f * x_slm[(BASE)+0][BI].s; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const short*)(x_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = x_slm[(BASE)+1][BI].d; XSV.s1 = 8.0f * x_slm[(BASE)+1][BI].s; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const short*)(x_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = x_slm[(BASE)+2][BI].d; XSV.s2 = 8.0f * x_slm[(BASE)+2][BI].s; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const short*)(x_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = x_slm[(BASE)+3][BI].d; XSV.s3 = 8.0f * x_slm[(BASE)+3][BI].s; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const short*)(x_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = x_slm[(BASE)+4][BI].d; XSV.s4 = 8.0f * x_slm[(BASE)+4][BI].s; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const short*)(x_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = x_slm[(BASE)+5][BI].d; XSV.s5 = 8.0f * x_slm[(BASE)+5][BI].s; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const short*)(x_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = x_slm[(BASE)+6][BI].d; XSV.s6 = 8.0f * x_slm[(BASE)+6][BI].s; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const short*)(x_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = x_slm[(BASE)+7][BI].d; XSV.s7 = 8.0f * x_slm[(BASE)+7][BI].s; }
+
+    for (int b0 = 0; b0 < 64; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            x_slm[lid >> 2][lid & 3] = Xq[(ulong)tids_slm[lid >> 2] * 64 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int bi = 0; bi < 4; ++bi) {
+            const int b = b0 + bi;
+            const uint4 qg = qsg[b]; const float dg_s = (float)scg[b];
+            const int8 bg = (int8)(
+                (int)(qg.s0 & 0x0F0F0F0Fu), (int)(qg.s1 & 0x0F0F0F0Fu),
+                (int)(qg.s2 & 0x0F0F0F0Fu), (int)(qg.s3 & 0x0F0F0F0Fu),
+                (int)((qg.s0 >> 4) & 0x0F0F0F0Fu), (int)((qg.s1 >> 4) & 0x0F0F0F0Fu),
+                (int)((qg.s2 >> 4) & 0x0F0F0F0Fu), (int)((qg.s3 >> 4) & 0x0F0F0F0Fu)
+            );
+            const uint4 qu = qsu[b]; const float du_s = (float)scu[b];
+            const int8 bu = (int8)(
+                (int)(qu.s0 & 0x0F0F0F0Fu), (int)(qu.s1 & 0x0F0F0F0Fu),
+                (int)(qu.s2 & 0x0F0F0F0Fu), (int)(qu.s3 & 0x0F0F0F0Fu),
+                (int)((qu.s0 >> 4) & 0x0F0F0F0Fu), (int)((qu.s1 >> 4) & 0x0F0F0F0Fu),
+                (int)((qu.s2 >> 4) & 0x0F0F0F0Fu), (int)((qu.s3 >> 4) & 0x0F0F0F0Fu)
+            );
+            LD_BQ4_A(0, bi, t_cnt0, a0, xd0, xs0)
+            ag0 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bg, (int8)(0))) * xd0 - xs0);
+            au0 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, bu, (int8)(0))) * xd0 - xs0);
+            if (t_cnt1 > 0) {
+                LD_BQ4_A(8, bi, t_cnt1, a1, xd1, xs1)
+                ag1 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bg, (int8)(0))) * xd1 - xs1);
+                au1 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, bu, (int8)(0))) * xd1 - xs1);
+            }
+            if (t_cnt2 > 0) {
+                LD_BQ4_A(16, bi, t_cnt2, a2, xd2, xs2)
+                ag2 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bg, (int8)(0))) * xd2 - xs2);
+                au2 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, bu, (int8)(0))) * xd2 - xs2);
+            }
+            if (t_cnt3 > 0) {
+                LD_BQ4_A(24, bi, t_cnt3, a3, xd3, xs3)
+                ag3 += dg_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bg, (int8)(0))) * xd3 - xs3);
+                au3 += du_s * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, bu, (int8)(0))) * xd3 - xs3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LD_BQ4_A
+
+    #define ST_SLM8(BASE, CNT, AG, AU) { \
+        const float8 o = (AG) * (AU) / (1.0f + exp(-(AG))); \
+        if (0 < (CNT)) h_slm[(BASE)+0][c] = o.s0; \
+        if (1 < (CNT)) h_slm[(BASE)+1][c] = o.s1; \
+        if (2 < (CNT)) h_slm[(BASE)+2][c] = o.s2; \
+        if (3 < (CNT)) h_slm[(BASE)+3][c] = o.s3; \
+        if (4 < (CNT)) h_slm[(BASE)+4][c] = o.s4; \
+        if (5 < (CNT)) h_slm[(BASE)+5][c] = o.s5; \
+        if (6 < (CNT)) h_slm[(BASE)+6][c] = o.s6; \
+        if (7 < (CNT)) h_slm[(BASE)+7][c] = o.s7; \
+    }
+    ST_SLM8(0,  t_cnt0, ag0, au0)
+    if (t_cnt1 > 0) ST_SLM8(8,  t_cnt1, ag1, au1)
+    if (t_cnt2 > 0) ST_SLM8(16, t_cnt2, ag2, au2)
+    if (t_cnt3 > 0) ST_SLM8(24, t_cnt3, ag3, au3)
+    #undef ST_SLM8
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int blk_base = (int)get_group_id(0) * 4;
+    const int total_blks = t_cnt * 4;
+    for (int idx = sg; idx < total_blks; idx += 8) {
+        const int ti = idx >> 2;
+        const int bi = idx & 3;
+        quant32_from_slm(&h_slm[ti][bi * 32], Hq + (ulong)(tk.w + (uint)ti) * 16 + (ulong)(blk_base + bi), lane);
+    }
+}
+
+// Batched MoE Down XMX kernel: processes ALL experts in a burst (or all resident experts) in ONE launch
+// using native Xe2 hardware FP32 atomic_fetch_add!
+SG16 kernel void moe_dn_q4xe2_batch_sg16(
+    global const Expert* experts,
+    global const ActQ8_32* Hq,
+    global const int* tok_ids,
+    global const float* tok_weights,
+    global const uint4* tasks,
+    global float* batch_out)
+{
+    __local ActQ8_32 h_slm[32][4];
+    __local int tids_slm[32];
+    __local float tw_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int r = ((int)get_group_id(0) << 7) + (sg << 4) + lane;
+    const uint4 tk = tasks[get_group_id(1)];
+    const int t_cnt = (int)tk.z;
+    const int t_cnt0 = min(8, t_cnt);
+    const int t_cnt1 = clamp(t_cnt - 8, 0, 8);
+    const int t_cnt2 = clamp(t_cnt - 16, 0, 8);
+    const int t_cnt3 = clamp(t_cnt - 24, 0, 8);
+    if (lid < t_cnt) {
+        tids_slm[lid] = tok_ids[tk.y + (uint)lid];
+        tw_slm[lid] = tok_weights[tk.y + (uint)lid];
+    }
+    const Expert e = experts[tk.x];
+    global const uchar* wd = (global const uchar*)e.down.address + (ulong)r * e.down.stride;
+    global const uint4* qs = (global const uint4*)wd;
+    global const half* sc = (global const half*)(wd + 256);
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+
+    #define LD_BH4_A(BASE, BI, CNT, AV, XDV, XSV) \
+        short8 AV = (short8)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const short*)(h_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = h_slm[(BASE)+0][BI].d; XSV.s0 = 8.0f * h_slm[(BASE)+0][BI].s; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const short*)(h_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = h_slm[(BASE)+1][BI].d; XSV.s1 = 8.0f * h_slm[(BASE)+1][BI].s; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const short*)(h_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = h_slm[(BASE)+2][BI].d; XSV.s2 = 8.0f * h_slm[(BASE)+2][BI].s; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const short*)(h_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = h_slm[(BASE)+3][BI].d; XSV.s3 = 8.0f * h_slm[(BASE)+3][BI].s; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const short*)(h_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = h_slm[(BASE)+4][BI].d; XSV.s4 = 8.0f * h_slm[(BASE)+4][BI].s; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const short*)(h_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = h_slm[(BASE)+5][BI].d; XSV.s5 = 8.0f * h_slm[(BASE)+5][BI].s; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const short*)(h_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = h_slm[(BASE)+6][BI].d; XSV.s6 = 8.0f * h_slm[(BASE)+6][BI].s; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const short*)(h_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = h_slm[(BASE)+7][BI].d; XSV.s7 = 8.0f * h_slm[(BASE)+7][BI].s; }
+
+    for (int b0 = 0; b0 < 16; b0 += 4) {
+        if (lid < (t_cnt << 2)) {
+            h_slm[lid >> 2][lid & 3] = Hq[(ulong)(tk.w + (uint)(lid >> 2)) * 16 + (b0 + (lid & 3))];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int bi = 0; bi < 4; ++bi) {
+            const int b = b0 + bi;
+            const uint4 q = qs[b]; const float ds = (float)sc[b];
+            const int8 b_mat = (int8)(
+                (int)(q.s0 & 0x0F0F0F0Fu), (int)(q.s1 & 0x0F0F0F0Fu),
+                (int)(q.s2 & 0x0F0F0F0Fu), (int)(q.s3 & 0x0F0F0F0Fu),
+                (int)((q.s0 >> 4) & 0x0F0F0F0Fu), (int)((q.s1 >> 4) & 0x0F0F0F0Fu),
+                (int)((q.s2 >> 4) & 0x0F0F0F0Fu), (int)((q.s3 >> 4) & 0x0F0F0F0Fu)
+            );
+            LD_BH4_A(0, bi, t_cnt0, a0, xd0, xs0)
+            acc0 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a0, b_mat, (int8)(0))) * xd0 - xs0);
+            if (t_cnt1 > 0) {
+                LD_BH4_A(8, bi, t_cnt1, a1, xd1, xs1)
+                acc1 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a1, b_mat, (int8)(0))) * xd1 - xs1);
+            }
+            if (t_cnt2 > 0) {
+                LD_BH4_A(16, bi, t_cnt2, a2, xd2, xs2)
+                acc2 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a2, b_mat, (int8)(0))) * xd2 - xs2);
+            }
+            if (t_cnt3 > 0) {
+                LD_BH4_A(24, bi, t_cnt3, a3, xd3, xs3)
+                acc3 += ds * (convert_float8(intel_sub_group_i8_i8_matrix_mad_k32(a3, b_mat, (int8)(0))) * xd3 - xs3);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #undef LD_BH4_A
+
+    #define ATOM_D8(BASE, CNT, ACC) { \
+        if (0 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+0] * 2048 + r), (ACC).s0 * tw_slm[(BASE)+0], memory_order_relaxed, memory_scope_device); \
+        if (1 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+1] * 2048 + r), (ACC).s1 * tw_slm[(BASE)+1], memory_order_relaxed, memory_scope_device); \
+        if (2 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+2] * 2048 + r), (ACC).s2 * tw_slm[(BASE)+2], memory_order_relaxed, memory_scope_device); \
+        if (3 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+3] * 2048 + r), (ACC).s3 * tw_slm[(BASE)+3], memory_order_relaxed, memory_scope_device); \
+        if (4 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+4] * 2048 + r), (ACC).s4 * tw_slm[(BASE)+4], memory_order_relaxed, memory_scope_device); \
+        if (5 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+5] * 2048 + r), (ACC).s5 * tw_slm[(BASE)+5], memory_order_relaxed, memory_scope_device); \
+        if (6 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+6] * 2048 + r), (ACC).s6 * tw_slm[(BASE)+6], memory_order_relaxed, memory_scope_device); \
+        if (7 < (CNT)) atomic_fetch_add_explicit((volatile global atomic_float*)(batch_out + (ulong)tids_slm[(BASE)+7] * 2048 + r), (ACC).s7 * tw_slm[(BASE)+7], memory_order_relaxed, memory_scope_device); \
+    }
+    ATOM_D8(0,  t_cnt0, acc0)
+    if (t_cnt1 > 0) ATOM_D8(8,  t_cnt1, acc1)
+    if (t_cnt2 > 0) ATOM_D8(16, t_cnt2, acc2)
+    if (t_cnt3 > 0) ATOM_D8(24, t_cnt3, acc3)
+    #undef ATOM_D8
+}
+#endif

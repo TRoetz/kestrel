@@ -1,0 +1,207 @@
+<div align="center">
+
+<br />
+
+<img src="assets/kestrel-icon.svg" width="84" height="84" alt="kestrel" />
+
+<h1>kestrel</h1>
+
+<p><strong>Run Qwen4-35B-A3B at real speeds on everyday 10–16 GB Intel Arc GPUs.</strong><br />
+<sub>Bare-metal Windows engine in Zig · Intel Level Zero · AOT OpenCL C 3.0 + XMX · Zero SYCL/oneAPI install</sub></p>
+
+<p>
+  <a href="https://github.com/orphytype/kestrel/releases/latest"><img src="https://img.shields.io/github/v/release/orphytype/kestrel?style=for-the-badge&color=3B6CF5&labelColor=18181B&label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D?style=for-the-badge&logo=zig&logoColor=white&labelColor=18181B" alt="Zig 0.17.1" />
+  <img src="https://img.shields.io/badge/Intel%20Arc-10–16%20GB-0071C5?style=for-the-badge&logo=intel&logoColor=white&labelColor=18181B" alt="Intel Arc 10-16 GB" />
+  <img src="https://img.shields.io/badge/Windows-x64-3B6CF5?style=for-the-badge&labelColor=18181B" alt="Windows x64" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/MIT-License-52525B?style=for-the-badge&labelColor=18181B" alt="MIT License" /></a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="#which-card-is-this-for">GPU Guide</a> &nbsp;·&nbsp;
+  <a href="#whats-under-the-hood">Architecture</a> &nbsp;·&nbsp;
+  <a href="#build-from-source">Build</a>
+</p>
+
+<br />
+
+<img src="assets/benchmark.png" alt="kestrel vs llama.cpp benchmark on Intel Arc B580 (12 GB)" width="900" />
+
+</div>
+
+<br />
+
+Most local setups assume you own a 24–32 GB workstation card. If you're on an **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, or **Arc A770 (16 GB)** under Windows, generic runtimes push cold experts through `mmap`, wreck your NVMe, and make you wait three and a half minutes for a single coding prompt.
+
+**kestrel** is built specifically for cards that don't have enough VRAM to hold the model. It talks straight to `ze_loader.dll` (Intel Level Zero), streams 4K-aligned experts from an exclusive L1 VRAM + pinned L2 RAM hierarchy with zero-copy PCIe DMA, compresses KV cache with **SealKV** (2–4 bit CPTC trellis coding), runs missing decode experts concurrently on your CPU's AVX2 threads, and encodes `768×768` images on XMX FP16 hardware in about a second.
+
+> [!IMPORTANT]
+> **Have a 24–32 GB card (Arc Pro B60 / B65 / B70)? Use [nxtlvlyt/b-line](https://github.com/nxtlvlyt/b-line) instead.**
+> `kestrel` is built for consumer **10–16 GB** cards that need hybrid VRAM+RAM caching to stay fast. While `kestrel` does support 24–32 GB cards (with a full-VRAM zero-sync path), `b-line` is purpose-built for full-VRAM workstation Arc cards and will give you higher throughput there.
+
+---
+
+## Quick Start
+
+No Zig compiler, no Intel oneAPI, and no runtime shader JIT stalls. You only need current Intel Arc Windows drivers.
+
+**1. Download the pre-built zip for your GPU from [Releases](https://github.com/orphytype/kestrel/releases/latest):**
+
+| Zip Archive | Target GPUs | Focus |
+| :--- | :--- | :--- |
+| **`kestrel-v0.1.0-win-x64-bmg_g21.zip`** | **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, **Arc Pro B50 (16 GB)** | Primary (Battlemage Xe2) |
+| **`kestrel-v0.1.0-win-x64-acm_g10.zip`** | **Arc A770 (16 GB)** | Primary (Alchemist `SG8` XMX) |
+| **`kestrel-v0.1.0-win-x64-bmg_g31.zip`** | Arc Pro B65 / B70 (32 GB) | Secondary *(see [b-line](https://github.com/nxtlvlyt/b-line) first)* |
+
+**2. Pull the pre-packed weights and start the server:**
+
+```powershell
+.\kestrel.exe pull
+.\kestrel.exe serve
+```
+
+`kestrel pull` downloads three files into `.\models\` (~31.5 GB total, resumable via built-in `curl.exe`):
+- `Qwen4-35B-A3B-UD-IQ3_S.kestrel` ([Hugging Face](https://huggingface.co/orphytype/Qwen4-35B-A3B-UD-IQ3_S-kestrel))
+- `Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf` (PLE n-gram shard from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF))
+- `mmproj-F16.gguf` (`768×768` vision encoder; pass `--no-vision` to skip)
+
+`kestrel serve` listens on `http://127.0.0.1:8080/v1` with OpenAI-compatible SSE streaming, tool calling, `768×768` GPU vision, and **SealKV (`K4V2` / `K2V2` / `K4V4`)** CPTC trellis-coded KV cache (`262K` context on 12+ GB or 10 GB B570 with `--kv k2v2`, auto `128K` on 10 GB with default `k4v2`). Point **Cline**, **Roo Code**, **OpenCode**, or **Open WebUI** straight at it.
+
+---
+
+## Benchmarks
+
+Same machine (**Intel Arc B580 12 GB, Ryzen 5 5600, 32 GB DDR4-3200, Windows 11**), same model (**Qwen4-35B-A3B `UD-IQ3_S`**), `4096 prompt + 128 decode` (`ctx=262144`): **SealKV `K4V2`** on `kestrel` vs `Q4_0` KV cache (`-fa on -ctk q4_0 -ctv q4_0 -ncmoe 30`) on `llama.cpp b13023` Vulkan:
+
+| Engine | Prefill (`pp4096`) | Decode (`tg128`) | Expert Cache / Disk I/O |
+| :--- | :--- | :--- | :--- |
+| **kestrel** (`SealKV K4V2`) | **1,126.0 tok/s** *(3.64 s · peak 1,130.1)* | **42.7 tok/s** *(68.3% L1 hit · peak 44.1)* | **100% experts in VRAM+RAM** *(2,992 L1 + 7,248 pinned L2 = 11.94 GiB)* |
+| **kestrel** (`SealKV K2V2`) | **1,058.2 tok/s** *(3.87 s)* | **39.4 tok/s** *(69.6% L1 hit)* | **100% experts in VRAM+RAM** *(3,181 L1 + 7,059 pinned L2 = 11.63 GiB)* |
+| llama.cpp Vulkan (`b13023`) | 158 tok/s | 23.0 tok/s | Windows page-cache `mmap` |
+| **Speedup (`K4V2` vs llama.cpp)** | **7.1× faster** | **1.9× faster** | — |
+
+Additional measurements on the same Arc B580:
+- **Vision (`768×768` PNG -> 576 tokens, 27-layer ViT):** **`1.08 s`** on GPU XMX FP16 (`~109 MiB` temporary VRAM, freed right after encoding).
+- **Startup & zero-copy memory:** `1.4 s` dense weight load + partial L1 VRAM warmup (`preloadL1Partial`) + pinned L2 RAM preload, `0%` SSD reads for experts during inference (only cold PLE lookups touch disk), `0 s` shader JIT.
+
+Own an **Arc B570 (10 GB)**, **Arc A770 (16 GB)**, or **Arc Pro B50 (16 GB)**? Run the built-in 15-second test and post your row to [BENCHMARKS.md](BENCHMARKS.md):
+
+```powershell
+.\kestrel.exe bench
+```
+
+---
+
+## Which Card Is This For?
+
+`kestrel` auto-selects your largest discrete Intel GPU via Level Zero (skipping Intel iGPUs on hybrid Intel CPU rigs; override with `--gpu <index>`) and adjusts context and cache sizing automatically:
+
+| VRAM | Cards | How `kestrel` Runs It | Auto Context | System RAM |
+| :--- | :--- | :--- | :--- | :--- |
+| **10 GB** | **Arc B570** | Hybrid L1 VRAM (76% cap, ~2.5K experts) + pinned L2 RAM (16 GiB target) + AVX2 workers | `128K` *(auto `k4v2`, `262K` w/ `k2v2`)* | 32 GB *(low SSD I/O)* |
+| **12 GB** | **Arc B580** *(tested)* | Hybrid L1 VRAM (75% cap, ~3.0K experts w/ `k4v2`, ~3.2K w/ `k2v2`) + ~11.9 GiB pinned L2 RAM + AVX2 workers | `262K` | 32 GB *(low SSD I/O)* |
+| **16 GB** | **Arc A770**, **Arc Pro B50** | High-hit Hybrid L1 (~6.0K experts in VRAM, ~59%) + ~7.0 GiB pinned L2 RAM | `262K` | 32 GB *(low SSD I/O)* |
+| **24–32 GB** | Arc Pro B60 / B65 / B70 | Supported (100% GPU-resident zero-sync mode), **but prefer [b-line](https://github.com/nxtlvlyt/b-line)** | `262K` | 16 GB+ |
+
+**Minimum requirements:** Windows 10/11 (`x86_64`), **10 GB VRAM** discrete Intel Arc GPU (8 GB A750 won't fit), any Intel or AMD CPU with **AVX2 + FMA**, and Windows pagefile set to *System Managed* so WDDM commit limits don't cap the L2 pool.
+
+---
+
+## What's Under the Hood
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Hybrid L1 VRAM + Pinned L2 RAM</h3>
+      Hot experts live in an associative L1 VRAM cache (partially preloaded at startup) while cold experts sit in an exclusive chunked pinned <code>zeMemAllocHost</code> L2 RAM pool loaded via overlapped Windows Direct I/O (<code>FILE_FLAG_NO_BUFFERING</code>). Both prefill bursts and decode L1 promotions DMA directly from pinned RAM with zero CPU staging memcpy, orchestrated by a GPU-only 18-event pipeline and two-stage L1 warmup swap. On decode misses, a coherent Host USM mailbox runs missing experts on AVX2 CPU threads (up to 16 workers) in parallel with GPU hits.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Hardware XMX on Xe2 &amp; Alchemist</h3>
+      All prefill GEMM (<code>M64</code>/<code>M32</code> split), F32 router (<code>gemm_f32_xmx_sg16</code>), batched fused-Q8 MoE super-kernels (<code>moe_gu_q4xe2_batch_q8_sg16</code> + <code>moe_dn_q4xe2_batch_sg16</code> with native FP32 atomics), QSA FP16 FlashAttention-2, and FP16 Vision kernels compile ahead of time via <code>ocloc</code> into systolic <code>dpas.8x8</code> instructions: <code>SG16</code> on Battlemage and <code>SG8</code> on Alchemist A770. Zero runtime shader JIT stalls.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>GPU-Accelerated 768px Vision</h3>
+      The full 27-layer ViT runs on Arc GPU cores using XMX FP16 DPAS, fused LayerNorm/GELU/2D-RoPE, and online-softmax FlashAttention — <strong>1.08 s</strong> per <code>768×768</code> image on an Arc B580. Temporary scratch (~109 MiB) is freed immediately after encoding, with automatic CPU fallback if VRAM is tight.
+    </td>
+    <td width="50%" valign="top">
+      <h3>SealKV 2–4 Bit KV &amp; Dual-Temp Thinking</h3>
+      <code>kestrel pack</code> uses MSE least-squares scale refinement for <code>Q4_0_XE2</code> (plus <code>--experts q8</code> and <code>--experts keep</code>). The KV cache runs <strong>SealKV</strong> (arXiv:2612.02036: CPTC <code>L=10</code> trellis coding + RHT + 16-token INT4 Block-Mean Subtraction + FP16 128-sink / 256-recent ring; <code>--kv k4v2|k2v2|k4v4</code>) with 64-thread Viterbi and XMX FP16 FlashAttention-2. Thinking uses dual-phase temperature (<code>0.9</code> inside <code>&lt;think&gt;</code> to prevent loops, dropping to <code>0.6</code> after <code>&lt;/think&gt;</code> for crisp final output; override with <code>--think-temp</code> / <code>--temp</code>), per-request <code>thinking_token_budget</code>, and an automatic N-gram loop breaker.
+    </td>
+  </tr>
+</table>
+
+For the module map and binary layout, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Build from Source
+
+Requires **Zig 0.17.1** and Intel **`ocloc`** (from Intel oneAPI or Graphics Compiler):
+
+```powershell
+zig build -Doptimize=ReleaseFast `
+  "-Docloc=C:\Program Files (x86)\Intel\oneAPI\ocloc\2025.1\bin\ocloc.exe"
+```
+
+Target other Arc architectures with `-Darch=acm_g10` (Arc A770, native `SG8` XMX) or `-Darch=bmg_g31` (auto-mapped to Intel IP `20.2.0`). Run the hardware + unit test suite with `zig build test`.
+
+---
+
+<details>
+<summary><strong>Manual Packing from GGUF (optional)</strong></summary>
+
+<br />
+
+If you'd rather pack directly from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (e.g. `UD-IQ3_S`, `UD-Q4_K_M`, or `Q8_0`):
+
+```powershell
+.\kestrel.exe pack `
+  .\models\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf `
+  .\models\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf `
+  .\models\Qwen4-35B-A3B-UD-IQ3_S.kestrel `
+  --experts q4    # q4 (MSE-refined Q4_0_XE2, default) | q8 (Q8_0_XE2) | keep (native GGUF codecs)
+```
+
+Packing temporarily needs ~50 GB free disk space; delete `00001-of-00002.gguf` afterward (~31 GB steady state).
+
+</details>
+
+<details>
+<summary><strong>All CLI Flags &amp; Per-Request JSON Options</strong></summary>
+
+<br />
+
+Clients can pass `temperature`, `think_temperature` (`thinking_temperature`), `top_p`, `top_k`, `min_p`, `presence_penalty`, `reasoning_effort` (`off` / `low` / `high` / `xhigh`), and `thinking_token_budget` in `/v1/chat/completions`; CLI flags override per-request values.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--model <path>` | `.\models\...` | Packed `.kestrel` file (auto-detected after `kestrel pull`) |
+| `--ple <path>` | `.\models\...` | PLE n-gram shard (`00002-of-00002.gguf`) |
+| `--mmproj <path>` | `.\models\...` | GPU-accelerated `768×768` Vision encoder (`mmproj-F16.gguf`) |
+| `--ctx <tokens>` | auto | Context window (`131072` auto on 10 GB B570, `262144` on 12+ GB or `--kv k2v2`) |
+| `--kv <mode>` | `k4v2` | SealKV CPTC KV cache mode: `k4v2` (default, ~3.3 b/v), `k2v2` (~2.3 b/v, max VRAM/RAM savings), `k4v4` (~4.3 b/v, lossless) |
+| `--gpu <index>` | auto | Select Intel GPU index from `kestrel probe` |
+| `--vram-cap-mb <MiB>` | `0` (auto) | WDDM VRAM cap (`0` = auto-scaled by VRAM tier) |
+| `--l2-ram-gb <GiB>` | auto | L2 RAM cache cap (`16` on 10 GB, `14` on 12–16 GB, `0` on 24–32 GB) |
+| `--think-budget <tokens>` | `0` | Cleanly close `</think>` at token cap (also per-request `thinking_token_budget`) |
+| `--dflash <path>` | none | Optional DFlash2 speculative draft model |
+| `--port <port>` | `8080` | HTTP listen port |
+| `--profile` | `false` | Print per-op decode and prefill timings |
+| `--temp` / `--think-temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty` | `0.9` think / `0.6` out | Override dual-phase thinking &amp; output sampling (`--think-temp -1` disables split) |
+
+</details>
+
+---
+
+## Credits & License
+
+- [SealKV (arXiv:2612.02036)](https://arxiv.org/abs/2612.02036) for 2- to 4-bit Computed Permutation Trellis Coding (CPTC) KV cache quantization.
+- [@raspy135](https://x.com/raspy135/status/2129447779777015836) for the Qwen4-35B-A3B dual-phase thinking temperature split (`0.9` in `<think>` / `0.6` on final output).
+- [nxtlvlyt/b-line](https://github.com/nxtlvlyt/b-line) for pushing Intel Arc Pro 32 GB performance and sharing Qwen4 anti-loop sampling findings with `r/IntelArc`.
+- Qwen Team for Qwen4-35B-A3B, and Unsloth for Dynamic GGUF quantizations.
+
+MIT License ([LICENSE](LICENSE)). See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

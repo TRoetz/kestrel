@@ -504,6 +504,8 @@ test {
     _ = @import("gpu.zig");
     _ = @import("engine.zig");
     _ = @import("tokenizer.zig");
+    _ = @import("chat.zig");
+    _ = @import("stream_parser.zig");
     _ = @import("ops.zig");
     _ = @import("sparse.zig");
     _ = @import("qsa.zig");

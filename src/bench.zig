@@ -6,7 +6,7 @@ const generate = @import("generate.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const version = "v0.1.0";
+pub const version = "v0.1.1";
 
 const MEMORYSTATUSEX = extern struct {
     dwLength: u32 = @sizeOf(MEMORYSTATUSEX),

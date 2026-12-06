@@ -457,6 +457,7 @@ pub const Engine = struct {
     ckpt_ple_dev: ?[]u8 = null,
     ckpt_ring_k: ?[]u8 = null,
     ckpt_ring_v: ?[]u8 = null,
+    ckpt_logits: ?[]f32 = null,
     ckpt_gdn_h: [g.gdn_layers][g.conv_kernel - 1][g.conv_width]f32 = undefined,
     ckpt_ple_h: [(g.conv_kernel - 1) * g.ple_order][g.residual]f32 = undefined,
     host_x: []f32 = undefined,
@@ -580,6 +581,7 @@ pub const Engine = struct {
         if (self.ckpt_ple_dev) |p| alloc.free(p);
         if (self.ckpt_ring_k) |p| alloc.free(p);
         if (self.ckpt_ring_v) |p| alloc.free(p);
+        if (self.ckpt_logits) |p| alloc.free(p);
         alloc.free(self.logits);
         if (self.vision) |v| v.deinit();
         if (self.dflash) |df| df.deinit();

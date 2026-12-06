@@ -64,13 +64,28 @@ fn appendDecoded(engine: *Engine, alloc: std.mem.Allocator, buf: *std.ArrayList(
     return buf.items[start..];
 }
 
-fn sampleLogitsSeen(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng, seen: ?[]const bool) !u32 {
+fn recentRunawayPenalty(recent: []const u32, id: u32) f32 {
+    if (recent.len < 10) return 0.0;
+    var count: usize = 0;
+    for (recent) |t| {
+        if (t == id) count += 1;
+    }
+    if (count < 10) return 0.0;
+    return 1.5 * @as(f32, @floatFromInt(count - 9));
+}
+
+fn sampleLogitsSeenRecent(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng, seen: ?[]const bool, recent: []const u32) !u32 {
     if (cfg.temperature <= 0.0) {
         if (!std.math.isFinite(logits[0])) return error.NonFiniteLogits;
         var best: u32 = 0;
-        for (logits[1..], 1..) |v, id| {
-            if (!std.math.isFinite(v)) return error.NonFiniteLogits;
-            if (v > logits[best]) best = @intCast(id);
+        var best_v: f32 = logits[0] - recentRunawayPenalty(recent, 0);
+        for (logits[1..], 1..) |v_raw, id| {
+            if (!std.math.isFinite(v_raw)) return error.NonFiniteLogits;
+            const v = v_raw - recentRunawayPenalty(recent, @intCast(id));
+            if (v > best_v) {
+                best = @intCast(id);
+                best_v = v;
+            }
         }
         return best;
     }
@@ -80,7 +95,8 @@ fn sampleLogitsSeen(logits: []const f32, cfg: SampleConfig, rng: *std.Random.Def
     for (0..k) |i| top[i] = .{ .id = 0, .v = -std.math.inf(f32) };
     for (logits, 0..) |v_raw, id| {
         if (!std.math.isFinite(v_raw)) continue;
-        const v = if (seen != null and cfg.presence_penalty > 0.0 and seen.?[id]) v_raw - cfg.presence_penalty else v_raw;
+        var v = if (seen != null and cfg.presence_penalty > 0.0 and seen.?[id]) v_raw - cfg.presence_penalty else v_raw;
+        if (recent.len >= 10) v -= recentRunawayPenalty(recent, @intCast(id));
         if (v > top[k - 1].v) {
             var pos: usize = k - 1;
             while (pos > 0 and v > top[pos - 1].v) : (pos -= 1) top[pos] = top[pos - 1];
@@ -114,6 +130,10 @@ fn sampleLogitsSeen(logits: []const f32, cfg: SampleConfig, rng: *std.Random.Def
         if (r <= 0) return top[i].id;
     }
     return top[cut - 1].id;
+}
+
+fn sampleLogitsSeen(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng, seen: ?[]const bool) !u32 {
+    return sampleLogitsSeenRecent(logits, cfg, rng, seen, &.{});
 }
 
 fn sampleLogits(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng) !u32 {
@@ -273,7 +293,7 @@ pub fn runEx(
     const prev_vis_ok = (prev_len > 0 and prompt.len > prev_len and
         std.mem.eql(u32, prompt[0..prev_len], engine.tokens.items) and
         engine.last_vision_hash == engine.visionPrefixHash(engine.countImagePads(engine.tokens.items)));
-    const ckpt_vis_ok = (!prev_vis_ok and ckpt_len > 0 and prompt.len > ckpt_len and
+    const ckpt_vis_ok = (!prev_vis_ok and ckpt_len > 0 and prompt.len >= ckpt_len and
         std.mem.eql(u32, prompt[0..ckpt_len], engine.ckpt_tokens.items) and
         engine.last_vision_hash == engine.visionPrefixHash(engine.countImagePads(engine.ckpt_tokens.items)));
     if (prev_vis_ok) {
@@ -596,7 +616,8 @@ pub fn runEx(
         }
     }
     while (i < limit) {
-        const id = try sampleLogitsSeen(engine.logits, sample_cfg.active(in_think_gen), &rng, seen_tok);
+        const recent_slice = if (ids.items.len > 32) ids.items[ids.items.len - 32 ..] else ids.items;
+        const id = try sampleLogitsSeenRecent(engine.logits, sample_cfg.active(in_think_gen), &rng, seen_tok, recent_slice);
         if (id == engine.tokenizer.eos or eot == id) {
             reason = "stop";
             break;
@@ -639,6 +660,15 @@ pub fn runEx(
                     if (i >= limit) break;
                     try engine.forward(tid_end, true);
                     continue;
+                }
+            }
+        } else {
+            // Output / tool-call degenerate loop guard (prevents runaway single-digit or phrase loops).
+            if (ids.items.len >= 32) {
+                if (detectOutputLoop(ids.items)) |lp| {
+                    std.debug.print("[loop-guard] detected {d}-token output loop at {d} tokens — stopping cleanly\n", .{ lp, ids.items.len });
+                    reason = "stop";
+                    break;
                 }
             }
         }
@@ -719,6 +749,44 @@ pub fn detectThinkingLoop(tokens: []const u32) ?usize {
     return null;
 }
 
+/// Detects degenerate repetition loops in final / tool-call output without false positives on
+/// legitimate code, SVG coordinates, or tables:
+/// - period L = 1:      48 consecutive identical tokens (e.g. `444444...`)
+/// - period L in 2..4:  16 consecutive identical copies
+/// - period L in 5..12:  8 consecutive identical copies
+/// - period L in 13..64: 4 consecutive identical copies
+pub fn detectOutputLoop(tokens: []const u32) ?usize {
+    const n = tokens.len;
+    if (n < 32) return null;
+    if (n >= 32) {
+        const last = tokens[n - 1];
+        var same = true;
+        for (tokens[n - 32 .. n - 1]) |t| {
+            if (t != last) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return 1;
+    }
+    var l: usize = 2;
+    while (l <= 64) : (l += 1) {
+        const reps: usize = if (l <= 4) 16 else if (l <= 12) 8 else 4;
+        if (n < l * reps) continue;
+        const tail = tokens[n - l .. n];
+        var ok = true;
+        for (1..reps) |r| {
+            const seg = tokens[n - (r + 1) * l .. n - r * l];
+            if (!std.mem.eql(u32, tail, seg)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return l;
+    }
+    return null;
+}
+
 test "detectThinkingLoop catches repeating thinking cycles without false positives" {
     // 1. Normal non-repeating reasoning trace -> null
     var normal: [64]u32 = undefined;
@@ -763,4 +831,18 @@ test "SampleConfig.active switches temperature between thinking and output phase
 
     const neg_off: SampleConfig = .{ .temperature = 0.5, .think_temperature = -1.0 };
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), neg_off.active(true).temperature, 1e-6);
+}
+
+test "detectOutputLoop catches single-token and phrase output spirals cleanly" {
+    var digits: [32]u32 = @splat(19);
+    try std.testing.expectEqual(@as(?usize, 1), detectOutputLoop(&digits));
+
+    var ok_short: [24]u32 = @splat(19);
+    try std.testing.expectEqual(@as(?usize, null), detectOutputLoop(&ok_short));
+
+    var phrase: [64]u32 = undefined;
+    for (0..4) |rep| {
+        for (0..16) |j| phrase[rep * 16 + j] = @intCast(500 + j);
+    }
+    try std.testing.expectEqual(@as(?usize, 16), detectOutputLoop(&phrase));
 }

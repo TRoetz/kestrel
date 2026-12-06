@@ -37,9 +37,10 @@
 | `gguf.zig` | Zero-mmap header-only GGUF parser. |
 | `geometry.zig` | Qwen4-35B-A3B model dimensions, layer layout (30 GDN + 10 QSA), and tensor validation. |
 | `tokenizer.zig` | BPE tokenizer and pre-tokenizer (`unicode_classes.zig`). |
-| `chat.zig` | Qwen4 chat template, tool-call XML formatting, and reasoning effort controls. |
-| `generate.zig` | Sampling loop with dual-phase thinking temperature (`0.9` inside `<think>` -> `0.6` final output; `--think-temp` / `--temp`), N-gram loop breaker, streaming token emission, and prefix-cache integration. |
-| `server.zig` | Multi-threaded OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`) with cancellation, `: queued` heartbeats, and per-request `think_temperature` / `thinking_token_budget`. |
+| `chat.zig` | Official Qwen4 GGUF chat template encoder (`<|im_start|>tool`, per-line `<tools>`, `tool_call_id` reordering, `preserve_thinking`, `reasoning_effort`). |
+| `stream_parser.zig` | Unified streaming & batch FSM parser for `<think>`, visible content, and live incremental schema-aware XML/JSON `<tool_call>` arguments with lossless UTF-8 streaming. |
+| `generate.zig` | Sampling loop with dual-phase thinking temperature (`0.9` inside `<think>` -> `0.6` final output; `--think-temp` / `--temp`), thinking & output loop guards (`detectThinkingLoop` / `detectOutputLoop`), runaway recent-repeat damping, and prefix-cache integration. |
+| `server.zig` | Multi-threaded OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`) with strict OpenAI SSE chunks, live tool-call argument deltas, cancellation, and `: queued` heartbeats. |
 | `vision.zig` | `768×768` (`48×48` patch grid) ViT encoder for `mmproj-F16.gguf` (GPU XMX FP16 path w/ automatic CPU fallback and 8-slot URI cache). |
 | `dflash.zig` | DFlash2 5-layer speculative draft model loader and tree-walk selector. |
 

@@ -52,9 +52,9 @@ No Zig compiler, no Intel oneAPI, and no runtime shader JIT stalls. You only nee
 
 | Zip Archive | Target GPUs | Focus |
 | :--- | :--- | :--- |
-| **`kestrel-v0.1.0-win-x64-bmg_g21.zip`** | **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, **Arc Pro B50 (16 GB)** | Primary (Battlemage Xe2) |
-| **`kestrel-v0.1.0-win-x64-acm_g10.zip`** | **Arc A770 (16 GB)** | Primary (Alchemist `SG8` XMX) |
-| **`kestrel-v0.1.0-win-x64-bmg_g31.zip`** | Arc Pro B65 / B70 (32 GB) | Secondary *(see [b-line](https://github.com/nxtlvlyt/b-line) first)* |
+| **`kestrel-v0.1.1-win-x64-bmg_g21.zip`** | **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, **Arc Pro B50 (16 GB)** | Primary (Battlemage Xe2) |
+| **`kestrel-v0.1.1-win-x64-acm_g10.zip`** | **Arc A770 (16 GB)** | Primary (Alchemist `SG8` XMX) |
+| **`kestrel-v0.1.1-win-x64-bmg_g31.zip`** | Arc Pro B65 / B70 (32 GB) | Secondary *(see [b-line](https://github.com/nxtlvlyt/b-line) first)* |
 
 **2. Pull the pre-packed weights and start the server:**
 
@@ -68,7 +68,7 @@ No Zig compiler, no Intel oneAPI, and no runtime shader JIT stalls. You only nee
 - `Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf` (PLE n-gram shard from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF))
 - `mmproj-F16.gguf` (`768×768` vision encoder; pass `--no-vision` to skip)
 
-`kestrel serve` listens on `http://127.0.0.1:8080/v1` with OpenAI-compatible SSE streaming, tool calling, `768×768` GPU vision, and **SealKV (`K4V2` / `K2V2` / `K4V4`)** CPTC trellis-coded KV cache (`262K` context on 12+ GB or 10 GB B570 with `--kv k2v2`, auto `128K` on 10 GB with default `k4v2`). Point **Cline**, **Roo Code**, **OpenCode**, or **Open WebUI** straight at it.
+`kestrel serve` listens on `http://127.0.0.1:8080/v1` with OpenAI-compatible SSE streaming, live incremental tool-call streaming, `768×768` GPU vision, and **SealKV (`K4V2` / `K2V2` / `K4V4`)** CPTC trellis-coded KV cache (`262K` context on 12+ GB or 10 GB B570 with `--kv k2v2`, auto `128K` on 10 GB with default `k4v2`). Point **pi**, **OpenCode**, **dsh**, or any OpenAI-compatible client straight at it.
 
 ---
 

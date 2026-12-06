@@ -40,6 +40,7 @@ pub fn savePrefillCheckpoint(self: *Engine) !void {
     if (self.ckpt_ple_dev == null) self.ckpt_ple_dev = try self.alloc.alloc(u8, ple_bytes);
     if (self.ckpt_ring_k == null) self.ckpt_ring_k = try self.alloc.alloc(u8, ring_total_b);
     if (self.ckpt_ring_v == null) self.ckpt_ring_v = try self.alloc.alloc(u8, ring_total_b);
+    if (self.ckpt_logits == null) self.ckpt_logits = try self.alloc.alloc(f32, g.vocab);
     try self.device.readBytes(self.ckpt_gdn.?, self.gdn_state);
     try self.device.readBytes(self.ckpt_hist.?, self.dev.history);
     try self.device.readBytes(self.ckpt_ple_dev.?, self.ple_history_dev);
@@ -48,6 +49,7 @@ pub fn savePrefillCheckpoint(self: *Engine) !void {
         try self.device.readBytes(self.ckpt_ring_k.?[l * ring_layer_b ..][0..ring_layer_b], kv.ring_k);
         try self.device.readBytes(self.ckpt_ring_v.?[l * ring_layer_b ..][0..ring_layer_b], kv.ring_v);
     }
+    @memcpy(self.ckpt_logits.?, self.logits);
     self.ckpt_gdn_h = self.gdn_history;
     self.ckpt_ple_h = self.ple_history;
     self.ckpt_tokens.clearRetainingCapacity();
@@ -70,6 +72,7 @@ pub fn restorePrefillCheckpoint(self: *Engine) !void {
     }
 
     try self.device.driver.syncImm();
+    if (self.ckpt_logits) |cl| @memcpy(self.logits, cl);
     self.gdn_history = self.ckpt_gdn_h;
     self.ple_history = self.ckpt_ple_h;
     self.tokens.clearRetainingCapacity();

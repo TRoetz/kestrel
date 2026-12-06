@@ -428,10 +428,12 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
             const e = re.string;
             if (std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "off")) {
                 effort = "off";
-            } else if (std.mem.eql(u8, e, "xhigh")) {
-                effort = "xhigh";
             } else if (std.mem.eql(u8, e, "low")) {
                 effort = "low";
+            } else if (std.mem.eql(u8, e, "medium")) {
+                effort = "high";
+            } else if (std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max")) {
+                effort = "xhigh";
             } else {
                 effort = "high";
             }

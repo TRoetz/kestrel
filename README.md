@@ -52,9 +52,9 @@ No Zig compiler, no Intel oneAPI, and no runtime shader JIT stalls. You only nee
 
 | Zip Archive | Target GPUs | Focus |
 | :--- | :--- | :--- |
-| **`kestrel-v0.1.1-win-x64-bmg_g21.zip`** | **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, **Arc Pro B50 (16 GB)** | Primary (Battlemage Xe2) |
-| **`kestrel-v0.1.1-win-x64-acm_g10.zip`** | **Arc A770 (16 GB)** | Primary (Alchemist `SG8` XMX) |
-| **`kestrel-v0.1.1-win-x64-bmg_g31.zip`** | Arc Pro B65 / B70 (32 GB) | Secondary *(see [b-line](https://github.com/nxtlvlyt/b-line) first)* |
+| **`kestrel-v0.1.2-win-x64-bmg_g21.zip`** | **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, **Arc Pro B50 (16 GB)** | Primary (Battlemage Xe2) |
+| **`kestrel-v0.1.2-win-x64-acm_g10.zip`** | **Arc A770 (16 GB)** | Primary (Alchemist `SG8` XMX) |
+| **`kestrel-v0.1.2-win-x64-bmg_g31.zip`** | Arc Pro B65 / B70 (32 GB) | Secondary *(see [b-line](https://github.com/nxtlvlyt/b-line) first)* |
 
 **2. Pull the pre-packed weights and start the server:**
 

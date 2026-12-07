@@ -3,11 +3,10 @@ const Engine = @import("engine.zig").Engine;
 const chat = @import("chat.zig");
 const generate = @import("generate.zig");
 const sp = @import("stream_parser.zig");
-const tok = @import("tokenizer.zig");
 const Io = std.Io;
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 
-const default_model = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
+const default_model = "qwen4-35b-a3b-ud-iq3_s";
 var next_call_seq = std.atomic.Value(u64).init(1);
 const json_hdr = &.{
     std.http.Header{ .name = "content-type", .value = "application/json" },
@@ -32,8 +31,41 @@ const EngineLock = struct {
     }
 };
 
-var engine_lock: EngineLock = .{};
+const max_lanes = 8;
+/// One lock per lane: lane 0 is the primary engine, lane i > 0 is `engine.lanes[i - 1]`.
+/// With `--lanes 1` this degenerates to the old single global engine lock.
+var lane_locks: [max_lanes]EngineLock = @splat(.{});
+/// Guards the assistant-turn cache, which lives on the primary engine and is shared by all lanes.
+var asst_lock: EngineLock = .{};
 var active_conns = std.atomic.Value(u32).init(0);
+
+fn laneCount(root: *const Engine) usize {
+    return @min(1 + root.lanes.len, max_lanes);
+}
+
+fn laneEngine(root: *Engine, idx: usize) *Engine {
+    return if (idx == 0) root else root.lanes[idx - 1];
+}
+
+fn tryAcquireLane(root: *const Engine) ?usize {
+    for (0..laneCount(root)) |i| {
+        if (lane_locks[i].tryLock()) return i;
+    }
+    return null;
+}
+
+fn acquireLane(root: *const Engine) usize {
+    while (true) {
+        if (tryAcquireLane(root)) |i| return i;
+        Sleep(2);
+    }
+}
+
+fn rememberTurn(root: *Engine, tool_id: []const u8, output_ids: []const u32, had_thinking: bool) void {
+    asst_lock.lock();
+    defer asst_lock.unlock();
+    root.rememberAssistantTurn(tool_id, output_ids, had_thinking);
+}
 
 const ConnCtx = struct {
     io: Io,
@@ -114,6 +146,10 @@ fn extractContent(a: std.mem.Allocator, engine: *Engine, val: std.json.Value, al
                             }
                             if (engine.vision) |vis| {
                                 if (url_opt) |url| {
+                                    // The vision encoder shares the GPU's command lists with any
+                                    // concurrently running lane.
+                                    engine.device.acquire();
+                                    defer engine.device.release();
                                     const enc = try vis.encodeDataUri(a, url);
                                     try all_vis.appendSlice(a, enc.embeds);
                                     try counts.append(a, enc.n_tokens);
@@ -358,31 +394,11 @@ fn jsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
     return if (val == .bool) val.bool else null;
 }
 
-fn jsonCjkGuard(obj: std.json.ObjectMap, key: []const u8) ?tok.CjkGuard {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .bool => |b| if (b) .on else .off,
-        .string => |s| tok.CjkGuard.parse(s) catch null,
-        else => null,
-    };
-}
-
-fn shouldBanCjkForMessages(msgs: []const chat.Message) bool {
-    for (msgs) |m| {
-        if (std.mem.eql(u8, m.role, "user")) {
-            if (tok.textRequestsCjk(m.content)) return false;
-        } else if (std.mem.eql(u8, m.role, "system")) {
-            if (tok.textContainsCjk(m.content)) return false;
-        }
-    }
-    return true;
-}
-
 fn stripQuery(target: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
 }
 
-fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stream) !void {
+fn handle(io: Io, alloc: std.mem.Allocator, root_engine: *Engine, stream: Io.net.Stream) !void {
     var recv: [16384]u8 = undefined;
     var send: [16384]u8 = undefined;
     var reader = stream.reader(io, &recv);
@@ -405,7 +421,7 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     if (req.head.method == .GET and std.mem.eql(u8, target, "/health")) {
         var hbuf: [160]u8 = undefined;
         const hmsg = std.fmt.bufPrint(&hbuf, "{{\"status\":\"ok\",\"kv_mode\":\"{s}\",\"ctx\":{d}}}", .{
-            engine.kv_mode.name(), engine.context,
+            root_engine.kv_mode.name(), root_engine.context,
         }) catch "{\"status\":\"ok\"}";
         return req.respond(hmsg, .{ .extra_headers = json_hdr, .keep_alive = false });
     }
@@ -473,6 +489,7 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         .respond_options = .{ .keep_alive = false },
     }) catch unreachable);
     var stream_resp: ?StreamResp = null;
+    var lane_idx: usize = 0;
     if (stream_mode) {
         stream_resp = try req.respondStreaming(&sbuf, .{
             .respond_options = .{
@@ -485,10 +502,16 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
             },
         });
         const sr = &(stream_resp.?);
-        if (!engine_lock.tryLock()) {
+        if (tryAcquireLane(root_engine)) |li| {
+            lane_idx = li;
+        } else {
             std.debug.print("[serve] queued concurrent stream (active={d})\n", .{active_conns.load(.monotonic)});
             var waited_ms: u32 = 0;
-            while (!engine_lock.tryLock()) {
+            while (true) {
+                if (tryAcquireLane(root_engine)) |li| {
+                    lane_idx = li;
+                    break;
+                }
                 if (waited_ms == 0 or waited_ms >= 2000) {
                     sr.writer.writeAll(": queued\n\n") catch return error.ClientDisconnected;
                     sr.writer.flush() catch return error.ClientDisconnected;
@@ -500,9 +523,11 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
             }
         }
     } else {
-        engine_lock.lock();
+        lane_idx = acquireLane(root_engine);
     }
-    defer engine_lock.unlock();
+    defer lane_locks[lane_idx].unlock();
+    const engine = laneEngine(root_engine, lane_idx);
+    if (root_engine.lanes.len > 0) std.debug.print("[serve] request on lane {d}\n", .{lane_idx});
 
     var msgs: std.ArrayList(chat.Message) = .empty;
     var all_vis: std.ArrayList(f32) = .empty;
@@ -535,8 +560,10 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         var exact_toks: ?[]const u32 = null;
         var exact_think: bool = true;
         if (std.mem.eql(u8, role, "assistant") and owned_tcs.len > 0) {
-            if (engine.lookupAssistantTurn(owned_tcs[0].id)) |hit| {
-                exact_toks = hit.tokens;
+            asst_lock.lock();
+            defer asst_lock.unlock();
+            if (root_engine.lookupAssistantTurn(owned_tcs[0].id)) |hit| {
+                exact_toks = try a.dupe(u32, hit.tokens);
                 exact_think = hit.had_thinking;
             }
         }
@@ -592,9 +619,6 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     const tb_req = jsonUsize(root_obj, "thinking_token_budget") orelse
         (if (ctk_obj) |c| jsonUsize(c, "thinking_token_budget") else null);
     if (tb_req) |v| sample_cfg.think_budget = v;
-    const cg_req = jsonCjkGuard(root_obj, "cjk_guard") orelse
-        (if (ctk_obj) |c| jsonCjkGuard(c, "cjk_guard") else null);
-    if (cg_req) |v| sample_cfg.cjk_guard = v;
 
     if (engine.sampling.temp) |v| {
         sample_cfg.temperature = v;
@@ -606,10 +630,6 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     if (engine.sampling.min_p) |v| sample_cfg.min_p = v;
     if (engine.sampling.presence_penalty) |v| sample_cfg.presence_penalty = v;
     if (engine.sampling.think_budget > 0) sample_cfg.think_budget = engine.sampling.think_budget;
-    if (engine.sampling.cjk_guard) |v| sample_cfg.cjk_guard = v;
-    if (sample_cfg.cjk_guard == .auto) {
-        sample_cfg.ban_cjk = shouldBanCjkForMessages(msgs.items);
-    }
 
     const prompt = chat.promptWithOptions(a, &engine.tokenizer, msgs.items, tools_str, .{
         .effort = effort,
@@ -653,13 +673,8 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     };
 
     const vis_hash: u64 = if (all_vis.items.len > 0) std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(all_vis.items)) else 0;
-    const cjk_ban_active = switch (sample_cfg.cjk_guard) {
-        .on => true,
-        .off => false,
-        .auto => sample_cfg.ban_cjk orelse false,
-    };
-    std.debug.print("[serve] req: {d} msgs, {d} tok, max={d}, temp={d:.2} (think={d:.2}), top_p={d:.2}, effort={s}, tools={}, cjk_guard={s}({s})\n", .{
-        msgs.items.len, prompt.len, max, sample_cfg.temperature, sample_cfg.think_temperature orelse sample_cfg.temperature, sample_cfg.top_p, effort, tools_str != null, sample_cfg.cjk_guard.name(), if (cjk_ban_active) "ban" else "allow",
+    std.debug.print("[serve] req: {d} msgs, {d} tok, max={d}, temp={d:.2} (think={d:.2}), top_p={d:.2}, effort={s}, tools={}\n", .{
+        msgs.items.len, prompt.len, max, sample_cfg.temperature, sample_cfg.think_temperature orelse sample_cfg.temperature, sample_cfg.top_p, effort, tools_str != null,
     });
     engine.in_side_req = is_side_req;
     engine.req_vision_hash = vis_hash;
@@ -710,7 +725,7 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
         try streamer.parser.finish();
         if (!is_side_req) {
             if (streamer.parser.first_tool_id) |ftid| {
-                engine.rememberAssistantTurn(ftid, result.output_ids, thinking);
+                rememberTurn(root_engine, ftid, result.output_ids, thinking);
             }
         }
         const finish_reason: []const u8 = if (streamer.parser.emitted_tools > 0) "tool_calls" else result.reason;
@@ -751,7 +766,7 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
 
     const parsed_out = try sp.parseBatch(a, result.text, thinking, schema_ptr, call_prefix);
     if (!is_side_req and parsed_out.tool_calls.len > 0) {
-        engine.rememberAssistantTurn(parsed_out.tool_calls[0].id, result.output_ids, thinking);
+        rememberTurn(root_engine, parsed_out.tool_calls[0].id, result.output_ids, thinking);
     }
     const finish_reason: []const u8 = if (parsed_out.tool_calls.len > 0) "tool_calls" else result.reason;
 
@@ -826,24 +841,4 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
 fn badRequest(req: *std.http.Server.Request, a: std.mem.Allocator, message: []const u8) !void {
     const output = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .message = message } }, .{});
     return req.respond(output, .{ .extra_headers = json_hdr, .keep_alive = false, .status = .bad_request });
-}
-
-test "shouldBanCjkForMessages ignores tool noise and allows explicit CJK user/system prompts" {
-    const exa_case = [_]chat.Message{
-        .{ .role = "system", .content = "You are a helpful coding assistant." },
-        .{ .role = "user", .content = "Answer in Russian, briefly what a kestrel is." },
-        .{ .role = "tool", .content = "Wikipedia sidebar: English | Русский | 中文 | 日本語" },
-    };
-    try std.testing.expect(shouldBanCjkForMessages(&exa_case));
-
-    const zh_req = [_]chat.Message{
-        .{ .role = "user", .content = "Translate 'kestrel' into Chinese." },
-    };
-    try std.testing.expect(!shouldBanCjkForMessages(&zh_req));
-
-    const zh_sys = [_]chat.Message{
-        .{ .role = "system", .content = "你是一个有用的助手。" },
-        .{ .role = "user", .content = "Hello" },
-    };
-    try std.testing.expect(!shouldBanCjkForMessages(&zh_sys));
 }

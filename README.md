@@ -52,9 +52,9 @@ No Zig compiler, no Intel oneAPI, and no runtime shader JIT stalls. You only nee
 
 | Zip Archive | Target GPUs | Focus |
 | :--- | :--- | :--- |
-| **`kestrel-v0.3.0-win-x64-bmg_g21.zip`** | **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, **Arc Pro B50 (16 GB)** | Primary (Battlemage Xe2) |
-| **`kestrel-v0.3.0-win-x64-acm_g10.zip`** | **Arc A770 (16 GB)** | Primary (Alchemist `SG8` XMX) |
-| **`kestrel-v0.3.0-win-x64-bmg_g31.zip`** | Arc Pro B65 / B70 (32 GB) | Secondary *(see [b-line](https://github.com/nxtlvlyt/b-line) first)* |
+| **`kestrel-v0.1.2-win-x64-bmg_g21.zip`** | **Arc B570 (10 GB)**, **Arc B580 (12 GB)**, **Arc Pro B50 (16 GB)** | Primary (Battlemage Xe2) |
+| **`kestrel-v0.1.2-win-x64-acm_g10.zip`** | **Arc A770 (16 GB)** | Primary (Alchemist `SG8` XMX) |
+| **`kestrel-v0.1.2-win-x64-bmg_g31.zip`** | Arc Pro B65 / B70 (32 GB) | Secondary *(see [b-line](https://github.com/nxtlvlyt/b-line) first)* |
 
 **2. Pull the pre-packed weights and start the server:**
 
@@ -63,12 +63,12 @@ No Zig compiler, no Intel oneAPI, and no runtime shader JIT stalls. You only nee
 .\kestrel.exe serve
 ```
 
-`kestrel pull` downloads three files into `.\models\` (~41.3 GiB total, resumable via built-in `curl.exe`):
-- `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel` ([Hugging Face](https://huggingface.co/orphytype/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-kestrel) — universal Alchemist/Xe2 repack of [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) `IQ3_XXS` with [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) v3.1 baked into `output.weight`)
-- `Qwen4-35B-A3B-ngram-Q8_0.gguf` (Q8_0 PLE n-gram shard from [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF))
-- `mmproj-Qwen4-35B-A3B-BF16.gguf` (`768×768` BF16 vision encoder from [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF); pass `--no-vision` to skip)
+`kestrel pull` downloads three files into `.\models\` (~31.5 GB total, resumable via built-in `curl.exe`):
+- `Qwen4-35B-A3B-UD-IQ3_S.kestrel` ([Hugging Face](https://huggingface.co/orphytype/Qwen4-35B-A3B-UD-IQ3_S-kestrel))
+- `Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf` (PLE n-gram shard from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF))
+- `mmproj-F16.gguf` (`768×768` vision encoder; pass `--no-vision` to skip)
 
-`kestrel serve` listens on `http://127.0.0.1:8080/v1` with OpenAI-compatible SSE streaming, live incremental tool-call streaming, `768×768` GPU vision, and **SealKV (`K4V2` / `K2V2` / `K4V4`)** CPTC trellis-coded KV cache (`192K` context on 12+ GB, auto `128K` on 10 GB; raise with `--ctx`). Point **pi**, **OpenCode**, **dsh**, or any OpenAI-compatible client straight at it.
+`kestrel serve` listens on `http://127.0.0.1:8080/v1` with OpenAI-compatible SSE streaming, live incremental tool-call streaming, `768×768` GPU vision, and **SealKV (`K4V2` / `K2V2` / `K4V4`)** CPTC trellis-coded KV cache (`262K` context on 12+ GB or 10 GB B570 with `--kv k2v2`, auto `128K` on 10 GB with default `k4v2`). Point **pi**, **OpenCode**, **dsh**, or any OpenAI-compatible client straight at it.
 
 ---
 
@@ -79,7 +79,7 @@ All commands auto-detect weights inside `.\models\` after `kestrel pull` (no `--
 ### Download weights (`pull`)
 
 ```powershell
-# Download packed model + Q8_0 PLE shard + Vision encoder into .\models\ (~41.3 GiB, resumable)
+# Download packed model + PLE shard + Vision encoder into .\models\ (~31.5 GB, resumable)
 .\kestrel.exe pull
 
 # Skip the 0.84 GB Vision encoder (text-only setup)
@@ -92,11 +92,11 @@ All commands auto-detect weights inside `.\models\` after `kestrel pull` (no `--
 ### Run the OpenAI-compatible server (`serve`)
 
 ```powershell
-# Default server on http://127.0.0.1:8080/v1 (SealKV K4V4 + Vision + 0.9/0.6 thinking temp)
+# Default server on http://127.0.0.1:8080/v1 (SealKV K4V2 + Vision + 0.9/0.6 thinking temp)
 .\kestrel.exe serve
 
-# 10 GB Arc B570: free KV VRAM for more L1 experts (or raise the context explicitly)
-.\kestrel.exe serve --kv k2v2 --ctx 196608
+# 10 GB Arc B570: unlock full 262K context (or free ~690 MiB VRAM for more L1 experts on 12+ GB)
+.\kestrel.exe serve --kv k2v2
 
 # Custom port, thinking token cap, and explicit sampling overrides
 .\kestrel.exe serve --port 11434 --think-budget 4096 --think-temp 0.9 --temp 0.6
@@ -108,11 +108,16 @@ All commands auto-detect weights inside `.\models\` after `kestrel pull` (no `--
 .\kestrel.exe probe
 .\kestrel.exe serve --gpu 1
 
+# Two cards (e.g. 2x Arc B580): split the 40 layers across GPU 0 and 1 (pipeline-parallel)
+.\kestrel.exe serve --gpus 0,1
+# ...uneven split when GPU 0 also drives the display, 2 concurrent requests when fully VRAM-resident
+.\kestrel.exe serve --gpus 0,1 --split 18 --lanes 2
+
 # Load weights from a custom folder outside .\models\
 .\kestrel.exe serve `
-  --model D:\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel `
-  --ple   D:\models\Qwen4-35B-A3B-ngram-Q8_0.gguf `
-  --mmproj D:\models\mmproj-Qwen4-35B-A3B-BF16.gguf
+  --model D:\models\Qwen4-35B-A3B-UD-IQ3_S.kestrel `
+  --ple   D:\models\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf `
+  --mmproj D:\models\mmproj-F16.gguf
 ```
 
 Send a quick request to the running server:
@@ -139,12 +144,12 @@ curl.exe http://127.0.0.1:8080/v1/chat/completions `
 ### Benchmark, profile & verify (`bench`, `verify`, `probe`)
 
 ```powershell
-# Default 16K prompt + 512 decode benchmark (appends a row to BENCHMARKS.md)
+# Standard 4096 prompt + 128 decode benchmark (appends a row to BENCHMARKS.md)
 .\kestrel.exe bench
 
-# Benchmark SealKV K2V2 or a realistic 64K coding-agent prompt
+# Benchmark SealKV K2V2 or a custom prompt/output length
 .\kestrel.exe bench --kv k2v2
-.\kestrel.exe bench --prompt-tokens 65536 --tokens 128
+.\kestrel.exe bench --prompt-tokens 8192 --tokens 128
 
 # Print per-op GPU/CPU timings for prefill and decode
 .\kestrel.exe bench --profile
@@ -160,15 +165,14 @@ curl.exe http://127.0.0.1:8080/v1/chat/completions `
 
 ## Benchmarks
 
-Same machine (**Intel Arc B580 12 GB, Ryzen 5 5600, 32 GB DDR4-3200, Windows 11**, `ctx=262144`): **SealKV `K4V2`** on `kestrel v0.2.0` (**GSQ-RCO `IQ3_XXS` + `Q8_0` n-gram + Multilingual-Fix v3.1**) across realistic **64K coding-agent**, **32K**, and **4K** contexts vs `llama.cpp b13023` Vulkan (`-fa on -ctk q4_0 -ctv q4_0 -ncmoe 30`) at 4K:
+Same machine (**Intel Arc B580 12 GB, Ryzen 5 5600, 32 GB DDR4-3200, Windows 11**), same model (**Qwen4-35B-A3B `UD-IQ3_S`**), `4096 prompt + 128 decode` (`ctx=262144`): **SealKV `K4V2`** on `kestrel` vs `Q4_0` KV cache (`-fa on -ctk q4_0 -ctv q4_0 -ncmoe 30`) on `llama.cpp b13023` Vulkan:
 
-| Engine / Context | Prefill | Decode (`tg128`) | Expert Cache / Disk I/O |
+| Engine | Prefill (`pp4096`) | Decode (`tg128`) | Expert Cache / Disk I/O |
 | :--- | :--- | :--- | :--- |
-| **kestrel v0.2.0 — 64K context** *(realistic coding agent)* | **550.0 tok/s** *(119.2 s · zero 10K stalls)* | **34.1 tok/s** *(58.0% L1 hit)* | **100% experts in VRAM+RAM** *(3,001 L1 + 7,239 pinned L2 = 11.93 GiB)* |
-| **kestrel v0.2.0 — 32K context** | **833.1 tok/s** *(39.3 s)* | **38.9 tok/s** *(61.1% L1 hit)* | **100% experts in VRAM+RAM** *(3,001 L1 + 7,239 pinned L2 = 11.93 GiB)* |
-| **kestrel v0.2.0 — 4K context** | **1,243.5 tok/s** *(3.3 s)* | **47.7 tok/s** *(70.8% L1 hit)* | **100% experts in VRAM+RAM** *(3,001 L1 + 7,239 pinned L2 = 11.93 GiB)* |
-| llama.cpp Vulkan (`b13023`, 4K ref) | 158.0 tok/s | 23.0 tok/s | Windows page-cache `mmap` |
-| **Speedup (kestrel 4K vs llama.cpp 4K)** | **7.9× faster** | **2.1× faster** | — |
+| **kestrel** (`SealKV K4V2`) | **1,126.0 tok/s** *(3.64 s · peak 1,130.1)* | **42.7 tok/s** *(68.3% L1 hit · peak 44.1)* | **100% experts in VRAM+RAM** *(2,992 L1 + 7,248 pinned L2 = 11.94 GiB)* |
+| **kestrel** (`SealKV K2V2`) | **1,058.2 tok/s** *(3.87 s)* | **39.4 tok/s** *(69.6% L1 hit)* | **100% experts in VRAM+RAM** *(3,181 L1 + 7,059 pinned L2 = 11.63 GiB)* |
+| llama.cpp Vulkan (`b13023`) | 158 tok/s | 23.0 tok/s | Windows page-cache `mmap` |
+| **Speedup (`K4V2` vs llama.cpp)** | **7.1× faster** | **1.9× faster** | — |
 
 Additional measurements on the same Arc B580:
 - **Vision (`768×768` PNG -> 576 tokens, 27-layer ViT):** **`1.08 s`** on GPU XMX FP16 (`~109 MiB` temporary VRAM, freed right after encoding).
@@ -188,12 +192,12 @@ Own an **Arc B570 (10 GB)**, **Arc A770 (16 GB)**, or **Arc Pro B50 (16 GB)**? R
 
 | VRAM | Cards | How `kestrel` Runs It | Auto Context | System RAM |
 | :--- | :--- | :--- | :--- | :--- |
-| **10 GB** | **Arc B570** | Hybrid L1 VRAM (76% cap, ~2.5K experts) + pinned L2 RAM (16 GiB target) + AVX2 workers | `128K` *(raise with `--ctx`)* | 32 GB *(low SSD I/O)* |
-| **12 GB** | **Arc B580** *(tested)* | Hybrid L1 VRAM (75% cap, ~3.0K experts) + ~11.9 GiB pinned L2 RAM + AVX2 workers | `192K` | 32 GB *(low SSD I/O)* |
-| **16 GB** | **Arc A770**, **Arc Pro B50** | High-hit Hybrid L1 (~6.0K experts in VRAM, ~59%) + ~7.0 GiB pinned L2 RAM | `192K` | 32 GB *(low SSD I/O)* |
-| **24-32 GB** | Arc Pro B60 / B65 / B70 | Supported (100% GPU-resident zero-sync mode), **but prefer [b-line](https://github.com/nxtlvlyt/b-line)** | `192K` | 16 GB+ |
+| **10 GB** | **Arc B570** | Hybrid L1 VRAM (76% cap, ~2.5K experts) + pinned L2 RAM (16 GiB target) + AVX2 workers | `128K` *(auto `k4v2`, `262K` w/ `k2v2`)* | 32 GB *(low SSD I/O)* |
+| **12 GB** | **Arc B580** *(tested)* | Hybrid L1 VRAM (75% cap, ~3.0K experts w/ `k4v2`, ~3.2K w/ `k2v2`) + ~11.9 GiB pinned L2 RAM + AVX2 workers | `262K` | 32 GB *(low SSD I/O)* |
+| **16 GB** | **Arc A770**, **Arc Pro B50** | High-hit Hybrid L1 (~6.0K experts in VRAM, ~59%) + ~7.0 GiB pinned L2 RAM | `262K` | 32 GB *(low SSD I/O)* |
+| **24–32 GB** | Arc Pro B60 / B65 / B70 | Supported (100% GPU-resident zero-sync mode), **but prefer [b-line](https://github.com/nxtlvlyt/b-line)** | `262K` | 16 GB+ |
 
-**Minimum requirements:** Windows 10/11 (`x86_64`), **10 GB VRAM** discrete Intel Arc GPU (8 GB A750 won't fit), any Intel or AMD CPU with **AVX2 + FMA + F16C**, and Windows pagefile set to *System Managed* so WDDM commit limits don't cap the L2 pool.
+**Minimum requirements:** Windows 10/11 (`x86_64`), **10 GB VRAM** discrete Intel Arc GPU (8 GB A750 won't fit), any Intel or AMD CPU with **AVX2 + FMA**, and Windows pagefile set to *System Managed* so WDDM commit limits don't cap the L2 pool.
 
 ---
 
@@ -217,7 +221,7 @@ Own an **Arc B570 (10 GB)**, **Arc A770 (16 GB)**, or **Arc Pro B50 (16 GB)**? R
     </td>
     <td width="50%" valign="top">
       <h3>SealKV 2–4 Bit KV &amp; Dual-Temp Thinking</h3>
-      <code>kestrel pack</code> uses MSE least-squares scale refinement for <code>Q4_0_XE2</code> (plus <code>--experts q8</code> and <code>--experts keep</code>). The KV cache runs <strong>SealKV</strong> (arXiv:2612.02036: CPTC <code>L=10</code> trellis coding + RHT + 16-token INT4 Block-Mean Subtraction + FP16 128-sink / 256-recent ring; <code>--kv k4v4|k4v2|k2v2</code>) with 64-thread Viterbi and XMX FP16 FlashAttention-2. Thinking uses dual-phase temperature (<code>0.9</code> inside <code>&lt;think&gt;</code> to prevent loops, dropping to <code>0.6</code> after <code>&lt;/think&gt;</code> for crisp final output; override with <code>--think-temp</code> / <code>--temp</code>), per-request <code>thinking_token_budget</code>, and an automatic N-gram loop breaker.
+      <code>kestrel pack</code> uses MSE least-squares scale refinement for <code>Q4_0_XE2</code> (plus <code>--experts q8</code> and <code>--experts keep</code>). The KV cache runs <strong>SealKV</strong> (arXiv:2612.02036: CPTC <code>L=10</code> trellis coding + RHT + 16-token INT4 Block-Mean Subtraction + FP16 128-sink / 256-recent ring; <code>--kv k4v2|k2v2|k4v4</code>) with 64-thread Viterbi and XMX FP16 FlashAttention-2. Thinking uses dual-phase temperature (<code>0.9</code> inside <code>&lt;think&gt;</code> to prevent loops, dropping to <code>0.6</code> after <code>&lt;/think&gt;</code> for crisp final output; override with <code>--think-temp</code> / <code>--temp</code>), per-request <code>thinking_token_budget</code>, and an automatic N-gram loop breaker.
     </td>
   </tr>
 </table>
@@ -244,18 +248,17 @@ Target other Arc architectures with `-Darch=acm_g10` (Arc A770, native `SG8` XMX
 
 <br />
 
-If you'd rather pack directly from [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (supports `IQ1_M` / `IQ2_*` / `IQ3_*` / `IQ4_*` / `Q*_K` / `Q8_0` / `BF16`, with optional `--lora` baking):
+If you'd rather pack directly from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (e.g. `UD-IQ3_S`, `UD-Q4_K_M`, or `Q8_0`):
 
 ```powershell
 .\kestrel.exe pack `
-  .\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf `
-  .\models\Qwen4-35B-A3B-ngram-Q8_0.gguf `
-  .\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel `
-  --experts q4 `
-  --lora .\models\qwen4-35b-a3b-multilingual-fix.gguf
+  .\models\Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf `
+  .\models\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf `
+  .\models\Qwen4-35B-A3B-UD-IQ3_S.kestrel `
+  --experts q4    # q4 (MSE-refined Q4_0_XE2, default) | q8 (Q8_0_XE2) | keep (native GGUF codecs)
 ```
 
-Or merge a GGUF LoRA cleanly into an existing `.kestrel` file in ~2 seconds with `.\kestrel.exe apply-lora <trunk.gguf> <pack.kestrel> <lora.gguf>[:scale]`. Packing temporarily needs ~56 GiB free disk space; delete `00001-of-00002.gguf` afterward (~41.3 GiB steady state).
+Packing temporarily needs ~50 GB free disk space; delete `00001-of-00002.gguf` afterward (~31 GB steady state).
 
 </details>
 
@@ -264,16 +267,19 @@ Or merge a GGUF LoRA cleanly into an existing `.kestrel` file in ~2 seconds with
 
 <br />
 
-Clients can pass `temperature`, `think_temperature` (`thinking_temperature`), `top_p`, `top_k`, `min_p`, `presence_penalty`, `cjk_guard` (`auto` / `on` / `off`), `reasoning_effort` (`off` / `low` / `high` / `xhigh`), and `thinking_token_budget` in `/v1/chat/completions`; CLI flags override per-request values.
+Clients can pass `temperature`, `think_temperature` (`thinking_temperature`), `top_p`, `top_k`, `min_p`, `presence_penalty`, `reasoning_effort` (`off` / `low` / `high` / `xhigh`), and `thinking_token_budget` in `/v1/chat/completions`; CLI flags override per-request values.
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--model <path>` | `.\models\...` | Packed `.kestrel` file (auto-detected after `kestrel pull`) |
 | `--ple <path>` | `.\models\...` | PLE n-gram shard (`00002-of-00002.gguf`) |
-| `--mmproj <path>` | `.\models\...` | GPU-accelerated `768×768` Vision encoder (`mmproj-Qwen4-35B-A3B-BF16.gguf`) |
-| `--ctx <tokens>` | auto | Context window (`131072` auto on 10 GB B570, `196608` on 12+ GB, `262144` with `--kv k2v2`) |
-| `--kv <mode>` | `k4v4` | SealKV CPTC KV cache mode: `k4v4` (default, ~4.3 b/v, lossless), `k4v2` (~3.3 b/v, balanced), `k2v2` (~2.3 b/v, max VRAM/RAM savings) |
+| `--mmproj <path>` | `.\models\...` | GPU-accelerated `768×768` Vision encoder (`mmproj-F16.gguf`) |
+| `--ctx <tokens>` | auto | Context window (`131072` auto on 10 GB B570, `262144` on 12+ GB or `--kv k2v2`) |
+| `--kv <mode>` | `k4v2` | SealKV CPTC KV cache mode: `k4v2` (default, ~3.3 b/v), `k2v2` (~2.3 b/v, max VRAM/RAM savings), `k4v4` (~4.3 b/v, lossless) |
 | `--gpu <index>` | auto | Select Intel GPU index from `kestrel probe` |
+| `--gpus <i,j,...>` | none | Pipeline-parallel across several GPUs: each card holds a contiguous slice of the 40 layers, its experts, KV and GDN state; only the 32 KiB residual crosses PCIe per token. DFlash is disabled |
+| `--split <l,...>` | even | Interior layer boundaries for `--gpus` (e.g. `--split 18` = layers 0–17 on the first card, 18–39 on the second) |
+| `--lanes <n>` | `1` | `serve` only: run `n` requests concurrently, overlapping across cards. Requires every card to hold all of its experts in VRAM (otherwise ignored with a warning) |
 | `--vram-cap-mb <MiB>` | `0` (auto) | WDDM VRAM cap (`0` = auto-scaled by VRAM tier) |
 | `--l2-ram-gb <GiB>` | auto | L2 RAM cache cap (`16` on 10 GB, `14` on 12–16 GB, `0` on 24–32 GB) |
 | `--think-budget <tokens>` | `0` | Cleanly close `</think>` at token cap (also per-request `thinking_token_budget`) |
@@ -281,7 +287,6 @@ Clients can pass `temperature`, `think_temperature` (`thinking_temperature`), `t
 | `--port <port>` | `8080` | HTTP listen port |
 | `--profile` | `false` | Print per-op decode and prefill timings |
 | `--temp` / `--think-temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty` | `0.9` think / `0.6` out | Override dual-phase thinking &amp; output sampling (`--think-temp -1` disables split) |
-| `--cjk-guard <auto\|on\|off>` | `auto` | Hard sampler-side Hanzi/CJK script-bleed guard (`auto` bans CJK tokens unless user/system requests CJK; `--no-cjk-guard` = `off`) |
 
 </details>
 
@@ -292,8 +297,6 @@ Clients can pass `temperature`, `think_temperature` (`thinking_temperature`), `t
 - [SealKV (arXiv:2612.02036)](https://arxiv.org/abs/2612.02036) for 2- to 4-bit Computed Permutation Trellis Coding (CPTC) KV cache quantization.
 - [@raspy135](https://x.com/raspy135/status/2129447779777015836) for the Qwen4-35B-A3B dual-phase thinking temperature split (`0.9` in `<think>` / `0.6` on final output).
 - [nxtlvlyt/b-line](https://github.com/nxtlvlyt/b-line) for pushing Intel Arc Pro 32 GB performance and sharing Qwen4 anti-loop sampling findings with `r/IntelArc`.
-- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) for GSQ-RCO non-uniform quantizations (100.2% BF16 recovery at `IQ3_XXS`), `Q8_0` n-gram table, and `BF16` vision projector.
-- [LPFchan](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) for the Rank-37 Multilingual-Fix LoRA v3.1 (eliminates cross-script Hanzi and stray English leaks across 60+ languages with zero speed or capability loss).
-- Qwen Team for Qwen4-35B-A3B.
+- Qwen Team for Qwen4-35B-A3B, and Unsloth for Dynamic GGUF quantizations.
 
 MIT License ([LICENSE](LICENSE)). See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

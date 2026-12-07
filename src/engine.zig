@@ -1,5 +1,4 @@
 const std = @import("std");
-const build_options = @import("build_options");
 const g = @import("geometry.zig");
 const gguf = @import("gguf.zig");
 const pack = @import("pack.zig");
@@ -15,7 +14,6 @@ pub const sealkv = @import("sealkv.zig");
 const cpu_moe = @import("cpu_moe.zig");
 const vision_mod = @import("vision.zig");
 pub const dflash_mod = @import("dflash.zig");
-pub const lora_mod = @import("lora.zig");
 const direct_io = @import("direct_io.zig");
 const profiler = @import("profiler.zig");
 const context_pool = @import("context_pool.zig");
@@ -185,33 +183,14 @@ const TensorSource = struct {
         const file_off = self.model.file.tensorFileOffset(t);
         const stg = self.model.load_stage.?;
         const chunk_cap: usize = 32 * 1024 * 1024;
-        const rb: usize = @intCast(t.ggml_type.rowBytes(cols));
-        const has_lora = if (self.model.active_loras) |ls| ls.hasTarget(t.name) else false;
-        if (has_lora) {
-            const ls = self.model.active_loras.?;
-            const rows_per_chunk = @max(@as(usize, 1), chunk_cap / rb);
-            var row_off: usize = 0;
-            var applied_here: usize = 0;
-            while (row_off < rows) {
-                const take_rows = @min(rows_per_chunk, rows - row_off);
-                const byte_off = row_off * rb;
-                const n = take_rows * rb;
-                try self.model.direct_file.readAt(file_off + byte_off, stg[0..n]);
-                applied_here = try lora_mod.applyRowRangeToBuffer(ls.matrices, t.name, t.ggml_type, cols, rows, row_off, take_rows, stg[0..n]);
-                try self.model.device.driver.copySync(device + byte_off, stg, n);
-                row_off += take_rows;
-            }
-            ls.applied_count += applied_here;
-        } else {
-            var off: usize = 0;
-            while (off < total_bytes) {
-                const n = @min(chunk_cap, total_bytes - off);
-                try self.model.direct_file.readAt(file_off + off, stg[0..n]);
-                try self.model.device.driver.copySync(device + off, stg, n);
-                off += n;
-            }
+        var off: usize = 0;
+        while (off < total_bytes) {
+            const n = @min(chunk_cap, total_bytes - off);
+            try self.model.direct_file.readAt(file_off + off, stg[0..n]);
+            try self.model.device.driver.copySync(device + off, stg, n);
+            off += n;
         }
-        return .{ .memory = device, .codec = @backingInt(t.ggml_type), .stride = @intCast(rb) };
+        return .{ .memory = device, .codec = @backingInt(t.ggml_type), .stride = @intCast(t.ggml_type.rowBytes(cols)) };
     }
 
     fn values(self: TensorSource, stem: []const u8, elements: usize) ![]const f32 {
@@ -225,12 +204,12 @@ const TensorSource = struct {
             try self.model.direct_file.readAt(file_off, std.mem.sliceAsBytes(f));
             return f;
         }
-        if (t.ggml_type != .f16 and t.ggml_type != .bf16) return error.InvalidVectorType;
+        if (t.ggml_type != .f16) return error.InvalidVectorType;
         const raw = try self.model.alloc.alloc(u8, total_bytes);
         defer self.model.alloc.free(raw);
         try self.model.direct_file.readAt(file_off, raw);
         const f = try a.alloc(f32, elements);
-        quant.dequantRowScalar(t.ggml_type, raw, f);
+        quant.dequantRowScalar(.f16, raw, f);
         return f;
     }
 
@@ -315,7 +294,6 @@ pub const SamplingOverrides = struct {
     top_k: ?usize = null,
     min_p: ?f32 = null,
     presence_penalty: ?f32 = null,
-    cjk_guard: ?tok.CjkGuard = null,
 };
 
 pub const VramPlan = struct {
@@ -333,6 +311,19 @@ pub fn computeVramPlan(
     slot_est: usize,
     requested_slots: usize,
 ) VramPlan {
+    return computeVramPlanLayers(vram_total_bytes, vram_cap_mb, est_fixed_bytes, slot_est, requested_slots, g.layers);
+}
+
+/// Same as computeVramPlan, but for a pipeline stage that only owns `n_layers` layers.
+pub fn computeVramPlanLayers(
+    vram_total_bytes: u64,
+    vram_cap_mb: usize,
+    est_fixed_bytes: usize,
+    slot_est: usize,
+    requested_slots: usize,
+    n_layers: usize,
+) VramPlan {
+    const max_slots: usize = n_layers * g.experts;
     const total_mib: usize = @intCast(vram_total_bytes / (1024 * 1024));
     const cap_mib: usize = if (vram_cap_mb > 0)
         vram_cap_mb
@@ -343,26 +334,43 @@ pub fn computeVramPlan(
     else if (total_mib <= 13 * 1024)
         (total_mib * 75) / 100
     else if (total_mib <= 20 * 1024)
-        (total_mib * 78) / 100
+        total_mib -| @max(@as(usize, 2048), (total_mib * 12) / 100)
     else
         total_mib -| @max(@as(usize, 2048), (total_mib * 8) / 100);
     const cap_bytes = cap_mib * 1024 * 1024;
-    var eff_slots: usize = @min(requested_slots, @as(usize, max_cache_slots));
+    var eff_slots: usize = @min(requested_slots, max_slots);
     if (est_fixed_bytes < cap_bytes) {
         const avail = cap_bytes - est_fixed_bytes;
         const max_safe = avail / @max(slot_est, 1);
-        if (eff_slots > max_safe and max_safe >= g.layers * g.routed) {
+        if (eff_slots > max_safe and max_safe >= n_layers * g.routed) {
             eff_slots = max_safe;
         }
     }
-    const all_res = (eff_slots >= max_cache_slots);
+    const all_res = (eff_slots >= max_slots);
     return .{
         .cap_mib = cap_mib,
         .cap_bytes = cap_bytes,
         .expert_slots = eff_slots,
         .all_experts_resident = all_res,
-        .l2_slots_needed = max_cache_slots -| eff_slots,
+        .l2_slots_needed = max_slots -| eff_slots,
     };
+}
+
+pub const StageSpec = struct {
+    gpu_index: ?usize = null,
+    layer_lo: usize = 0,
+    layer_hi: usize = g.layers,
+    stage_index: usize = 0,
+    n_stages: usize = 1,
+    lanes: usize = 1,
+};
+
+pub fn qsaBefore(layer: usize) usize {
+    var n: usize = 0;
+    for (0..layer) |l| {
+        if (g.isQsa(l)) n += 1;
+    }
+    return n;
 }
 
 pub const Engine = struct {
@@ -396,8 +404,28 @@ pub const Engine = struct {
     decode_tok_counter: u64 = 0,
 
     tokenizer: tok.Tokenizer,
-    device: gpu.Gpu,
+    device: *gpu.Gpu,
     staging: ?[*]u8 = null,
+
+    // Multi-GPU pipeline parallelism: each stage Engine owns layers [layer_lo, layer_hi)
+    // on its own card and forwards the residual stream to `next_stage`. Stage 0 is the
+    // public handle; single-GPU runs are a one-stage chain covering all layers.
+    layer_lo: usize = 0,
+    layer_hi: usize = g.layers,
+    qsa_lo: usize = 0,
+    qsa_hi: usize = g.qsa_layers,
+    stage_index: usize = 0,
+    next_stage: ?*Engine = null,
+    owns_logits: bool = true,
+    is_lane_clone: bool = false,
+    lanes: []*Engine = &.{},
+    largest_slot: usize = 0,
+    handoff_x: []f32 = &.{},
+    pf_handoff: [2][]f32 = .{ &.{}, &.{} },
+    pf_tokens: [2][]u32 = .{ &.{}, &.{} },
+    pf_handoff_cur: usize = 0,
+    pf_thread: ?std.Thread = null,
+    pf_err: ?anyerror = null,
     gdn_state: [*]u8 = undefined,
     gdn_history: [g.gdn_layers][g.conv_kernel - 1][g.conv_width]f32 = undefined,
     ple_history: [(g.conv_kernel - 1) * g.ple_order][g.residual]f32 = undefined,
@@ -448,8 +476,6 @@ pub const Engine = struct {
     req_vision_hash: u64 = 0,
 
     dflash: ?*dflash_mod.DFlash2 = null,
-    active_loras: ?*lora_mod.LoraSet = null,
-    lora_label: []const u8 = "",
     dflash_aux_dev: ?[*]u8 = null,
     dflash_tap_start: usize = std.math.maxInt(usize),
     dflash_k: usize = 4,
@@ -466,13 +492,6 @@ pub const Engine = struct {
     verify_qsa_stage_v: ?[*]u8 = null,
     verify_logits_dev: ?[*]u8 = null,
     verify_logits_host: ?[]f32 = null,
-    verify_topk_ids_dev: ?[*]u8 = null,
-    verify_topk_vals_dev: ?[*]u8 = null,
-    verify_topk_ids_pin: ?[*]u8 = null,
-    verify_topk_vals_pin: ?[*]u8 = null,
-    verify_tasks_dev: ?[*]u8 = null,
-    verify_tasks_pin: ?[*]u8 = null,
-    verify_act_pin: ?[*]u8 = null,
 
     in_side_req: bool = false,
     cancel_cb: ?CancelFn = null,
@@ -492,11 +511,8 @@ pub const Engine = struct {
     ckpt_gdn_h: [g.gdn_layers][g.conv_kernel - 1][g.conv_width]f32 = undefined,
     ckpt_ple_h: [(g.conv_kernel - 1) * g.ple_order][g.residual]f32 = undefined,
     host_x: []f32 = undefined,
-    prefer_batched_decode: bool = build_options.is_acm,
-    batched_decode: bool = false,
-    pending_cpu_out_layer: ?usize = null,
 
-    kv_mode: sealkv.Mode = .k4v4,
+    kv_mode: sealkv.Mode = .k4v2,
     kv_layout: sealkv.LayerLayout = undefined,
     qsa_kv: [g.qsa_layers]QsaKvDev = undefined,
     qsa_rows: usize = 0,
@@ -515,16 +531,87 @@ pub const Engine = struct {
     } = undefined,
 
     pub fn init(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context: usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb: usize, vram_cap_mb: usize, reserve_dflash_mb: usize) !*Engine {
-        return initEx(io, alloc, path, ple_path, context, cache_slots, pin, usm, l2_ram_gb, vram_cap_mb, reserve_dflash_mb, null, .k4v4);
+        return initEx(io, alloc, path, ple_path, context, cache_slots, pin, usm, l2_ram_gb, vram_cap_mb, reserve_dflash_mb, null, .k4v2);
     }
 
     pub fn initEx(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode: sealkv.Mode) !*Engine {
-        return initExLora(io, alloc, path, ple_path, context_opt, cache_slots, pin, usm, l2_ram_gb_opt, vram_cap_mb, reserve_dflash_mb, gpu_index, kv_mode, &.{});
+        return initStage(io, alloc, path, ple_path, context_opt, cache_slots, pin, usm, l2_ram_gb_opt, vram_cap_mb, reserve_dflash_mb, kv_mode, .{ .gpu_index = gpu_index });
     }
 
-    pub fn initExLora(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode: sealkv.Mode, lora_specs: []const []const u8) !*Engine {
+    /// Pipeline-parallel engine over several GPUs. `bounds` lists the n-1 interior layer
+    /// boundaries (empty = even split). `lanes` reserves VRAM for that many concurrent
+    /// sequences (the lanes themselves are created later by `createLanes`). An empty
+    /// `gpu_indices` means a single stage on `default_gpu`. Returns stage 0.
+    pub fn initPipeline(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_indices: []const usize, default_gpu: ?usize, bounds: []const usize, kv_mode: sealkv.Mode, lanes: usize) !*Engine {
+        const n = @max(gpu_indices.len, 1);
+        if (n > g.layers) return error.InvalidSettings;
+        var edges: [g.layers + 1]usize = undefined;
+        edges[0] = 0;
+        edges[n] = g.layers;
+        if (bounds.len == 0) {
+            for (1..n) |i| edges[i] = (g.layers * i) / n;
+        } else {
+            if (bounds.len != n - 1) return error.InvalidSplit;
+            for (bounds, 1..) |b, i| edges[i] = b;
+        }
+        for (0..n) |i| {
+            if (edges[i + 1] <= edges[i]) return error.InvalidSplit;
+        }
+        var head: ?*Engine = null;
+        errdefer if (head) |h| h.deinit();
+        var prev: ?*Engine = null;
+        var ctx: ?usize = context_opt;
+        for (0..n) |i| {
+            const st = try initStage(io, alloc, path, ple_path, ctx, cache_slots, pin, usm, l2_ram_gb_opt, vram_cap_mb, reserve_dflash_mb, kv_mode, .{
+                .gpu_index = if (gpu_indices.len == 0) default_gpu else gpu_indices[i],
+                .layer_lo = edges[i],
+                .layer_hi = edges[i + 1],
+                .stage_index = i,
+                .n_stages = n,
+                .lanes = @max(lanes, 1),
+            });
+            ctx = st.context;
+            if (prev) |p| {
+                p.linkNext(st) catch |err| {
+                    st.deinit();
+                    return err;
+                };
+            } else head = st;
+            prev = st;
+            if (n > 1) {
+                std.debug.print("[multi-gpu] stage {d}: GPU {d} ({s}) layers {d}..{d}\n", .{
+                    i, gpu_indices[i], st.device.driver.deviceName(), edges[i], edges[i + 1] - 1,
+                });
+            }
+        }
+        return head.?;
+    }
+
+    fn linkNext(self: *Engine, nx: *Engine) !void {
+        if (self.handoff_x.len == 0) self.handoff_x = try self.alloc.alloc(f32, residual);
+        if (nx.owns_logits) self.alloc.free(nx.logits);
+        nx.logits = self.logits;
+        nx.owns_logits = false;
+        self.next_stage = nx;
+    }
+
+    pub fn lastStage(self: *Engine) *Engine {
+        var s = self;
+        while (s.next_stage) |nx| s = nx;
+        return s;
+    }
+
+    pub fn stageCount(self: *const Engine) usize {
+        var n: usize = 1;
+        var s = self;
+        while (s.next_stage) |nx| : (n += 1) s = nx;
+        return n;
+    }
+
+    fn initStage(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, kv_mode: sealkv.Mode, spec: StageSpec) !*Engine {
         if (cache_slots < g.layers * g.routed or cache_slots > max_cache_slots)
             return error.InvalidSettings;
+        if (spec.layer_lo >= spec.layer_hi or spec.layer_hi > g.layers) return error.InvalidSplit;
         try quant.requireAvx2();
         const self = try alloc.create(Engine);
         errdefer alloc.destroy(self);
@@ -540,18 +627,24 @@ pub const Engine = struct {
         errdefer shard.close();
         const ple = try pack.Ple.init(&file, &shard);
         const ple_row_bytes: usize = @intCast(ple.info.ggml_type.rowBytes(g.ple_dim));
-        var gpu_device = try gpu.Gpu.initDevice(alloc, 0, gpu_index);
+        const gpu_device = try alloc.create(gpu.Gpu);
+        errdefer alloc.destroy(gpu_device);
+        gpu_device.* = try gpu.Gpu.initDevice(alloc, 0, spec.gpu_index);
         errdefer gpu_device.deinit();
         const is_10gb_class = gpu_device.driver.vram_total_bytes >= 4 * 1024 * 1024 * 1024 and gpu_device.driver.vram_total_bytes < 11 * 1024 * 1024 * 1024;
-        const context: usize = context_opt orelse if (is_10gb_class and kv_mode != .k2v2) 131072 else 196608;
-        const l2_ram_gb: usize = l2_ram_gb_opt orelse if (is_10gb_class) 16 else 14;
+        const context: usize = context_opt orelse if (is_10gb_class and kv_mode != .k2v2) 131072 else 262144;
+        const l2_ram_total_gb: usize = l2_ram_gb_opt orelse if (is_10gb_class) 16 else 14;
+        const n_owned = spec.layer_hi - spec.layer_lo;
+        // The L2 RAM budget is shared by all pipeline stages in proportion to their layers.
+        const l2_ram_gb: usize = if (spec.n_stages > 1) @max(@as(usize, 1), (l2_ram_total_gb * n_owned + g.layers - 1) / g.layers) else l2_ram_total_gb;
         if (context == 0 or context > g.context_limit) return error.InvalidSettings;
         if (is_10gb_class and (context_opt == null or l2_ram_gb_opt == null)) {
             std.debug.print("[vram-guard] 10 GB GPU detected ({d} MiB) -> auto ctx={d} ({s}), L2 RAM target={d} GiB\n", .{
                 gpu_device.driver.vram_total_bytes / (1024 * 1024), context, kv_mode.name(), l2_ram_gb,
             });
         }
-        const ple_cache_mib: usize = if (gpu_device.driver.vram_total_bytes >= 22 * 1024 * 1024 * 1024) 1024 else if (is_10gb_class) 384 else 512;
+        const owns_ple = (g.ple_layer >= spec.layer_lo and g.ple_layer < spec.layer_hi);
+        const ple_cache_mib: usize = if (!owns_ple) 0 else if (gpu_device.driver.vram_total_bytes >= 22 * 1024 * 1024 * 1024) 1024 else if (is_10gb_class) 384 else 512;
         var ple_cache = try direct_io.PleCache.init(alloc, ple_path, ple.offset, ple_row_bytes, ple_cache_mib);
         errdefer ple_cache.deinit();
         var tokenizer = try tok.Tokenizer.init(alloc, &file);
@@ -579,6 +672,11 @@ pub const Engine = struct {
             .logits = logits,
             .usm = usm,
             .kv_mode = kv_mode,
+            .layer_lo = spec.layer_lo,
+            .layer_hi = spec.layer_hi,
+            .qsa_lo = qsaBefore(spec.layer_lo),
+            .qsa_hi = qsaBefore(spec.layer_hi),
+            .stage_index = spec.stage_index,
         };
         errdefer {
             if (self.load_stage) |p| self.device.driver.freeMem(p);
@@ -588,30 +686,9 @@ pub const Engine = struct {
             if (self.vram_slot_map_stage) |p| self.device.driver.freeMem(p);
             if (self.host_mailbox) |p| self.device.driver.freeMem(p);
             if (self.host_cpu_out) |p| self.device.driver.freeMem(p);
-            gpu_device = self.device;
             self.arena.deinit();
         }
-        var lora_set: ?lora_mod.LoraSet = null;
-        var lora_t0 = Io.Clock.awake.now(io);
-        if (lora_specs.len > 0) {
-            lora_t0 = Io.Clock.awake.now(io);
-            lora_set = try lora_mod.loadSpecs(io, alloc, lora_specs);
-            self.active_loras = &lora_set.?;
-        }
-        defer {
-            self.active_loras = null;
-            if (lora_set) |*ls| ls.deinit();
-        }
-        try self.load(cache_slots, pin, l2_ram_gb, vram_cap_mb, reserve_dflash_mb);
-        if (lora_set) |*ls| {
-            const ldt = @as(f64, @floatFromInt(lora_t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) * 1e-9;
-            std.debug.print("[lora] dynamically merged {d}/{d} adapter matrices in VRAM (0% runtime overhead, 0 MiB extra VRAM) in {d:.2}s\n", .{
-                ls.applied_count, ls.matrices.len, ldt,
-            });
-            if (ls.applied_count == 0) {
-                std.debug.print("[lora] warning: 0 adapter matrices matched packed model tensors\n", .{});
-            }
-        }
+        try self.load(cache_slots, pin, l2_ram_gb, vram_cap_mb, reserve_dflash_mb, spec);
         if (self.qsa_sparse != null) {
             self.sparse.setPacketSink(.{ .ctx = &self.qsa_sparse.?, .upload = QsaStage.uploadSealed });
         }
@@ -622,6 +699,17 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         const alloc = self.alloc;
+        self.drainPipeline() catch {};
+        for (self.lanes) |ln| ln.deinit();
+        if (self.lanes.len > 0) alloc.free(self.lanes);
+        if (self.next_stage) |nx| nx.deinit();
+        if (self.handoff_x.len > 0) alloc.free(self.handoff_x);
+        for (self.pf_handoff) |buf| {
+            if (buf.len > 0) alloc.free(buf);
+        }
+        for (self.pf_tokens) |buf| {
+            if (buf.len > 0) alloc.free(buf);
+        }
         self.tokens.deinit(alloc);
         self.ckpt_tokens.deinit(alloc);
         for (&self.asst_cache) |*e| {
@@ -640,18 +728,20 @@ pub const Engine = struct {
         if (self.ckpt_ring_k) |p| alloc.free(p);
         if (self.ckpt_ring_v) |p| alloc.free(p);
         if (self.ckpt_logits) |p| alloc.free(p);
-        alloc.free(self.logits);
+        if (self.owns_logits) alloc.free(self.logits);
+        self.sparse.deinit();
+        self.arena.deinit();
+        if (self.is_lane_clone) {
+            // Device buffers of a lane live in the shared Gpu's buffer list and are
+            // released with the primary stage; weights/caches/files are borrowed.
+            alloc.destroy(self);
+            return;
+        }
         if (self.vision) |v| v.deinit();
         if (self.dflash) |df| df.deinit();
         if (self.verify_logits_host) |vl| alloc.free(vl);
-        if (self.verify_topk_ids_pin) |p| self.device.driver.freeMem(p);
-        if (self.verify_topk_vals_pin) |p| self.device.driver.freeMem(p);
-        if (self.verify_tasks_pin) |p| self.device.driver.freeMem(p);
-        if (self.verify_act_pin) |p| self.device.driver.freeMem(p);
         self.cpu_pool.deinit(alloc);
-        self.sparse.deinit();
         self.tokenizer.deinit();
-        self.arena.deinit();
 
         if (self.embedding_data.len > 0) alloc.free(self.embedding_data);
         if (self.l2_ready) self.l2_cache.deinit();
@@ -672,13 +762,165 @@ pub const Engine = struct {
         if (self.batch.host_stage[1]) |p| self.device.driver.freeMem(p);
         if (self.qsa_sparse) |*qs| qs.deinit();
         self.device.deinit();
+        alloc.destroy(self.device);
         self.shard.close();
         self.file.close();
         alloc.destroy(self);
     }
 
-    fn load(self: *Engine, cache_slots: usize, pin: bool, l2_ram_gb: usize, vram_cap_mb: usize, reserve_dflash_mb: usize) !void {
+    /// Wait for any asynchronous downstream prefill work in this pipeline chain and
+    /// surface its error. Must run before anything touches downstream stage state.
+    pub fn drainPipeline(self: *Engine) !void {
+        var first_err: ?anyerror = null;
+        var s: ?*Engine = self.next_stage;
+        while (s) |st| : (s = st.next_stage) {
+            if (st.pf_thread) |t| {
+                t.join();
+                st.pf_thread = null;
+            }
+            if (st.pf_err) |e| {
+                st.pf_err = null;
+                if (first_err == null) first_err = e;
+            }
+        }
+        if (first_err) |e| return e;
+    }
+
+    /// Create `n - 1` additional lanes (independent sequences sharing this chain's weights)
+    /// so `serve` can run that many requests concurrently. Requires every stage to be
+    /// fully VRAM-resident with DFlash off; otherwise stays single-lane.
+    pub fn createLanes(self: *Engine, n: usize) !void {
+        if (n <= 1 or self.lanes.len > 0) return;
+        var s: ?*Engine = self;
+        while (s) |st| : (s = st.next_stage) {
+            if (!st.all_experts_resident or !st.l1_preloaded or st.dflash != null or st.qsa_sparse != null) {
+                std.debug.print("[lanes] --lanes {d} ignored: needs all experts VRAM-resident on every GPU, DFlash off and context <= 262144 (stage {d} not eligible)\n", .{ n, st.stage_index });
+                return;
+            }
+        }
+        const list = try self.alloc.alloc(*Engine, n - 1);
+        var made: usize = 0;
+        errdefer {
+            for (list[0..made]) |ln| ln.deinit();
+            self.alloc.free(list);
+        }
+        for (0..n - 1) |k| {
+            var lane_head: ?*Engine = null;
+            errdefer if (lane_head) |h| h.deinit();
+            var prev: ?*Engine = null;
+            var src: ?*Engine = self;
+            while (src) |sp| : (src = sp.next_stage) {
+                const ln = try sp.initLane();
+                if (prev) |p| {
+                    p.linkNext(ln) catch |err| {
+                        ln.deinit();
+                        return err;
+                    };
+                } else lane_head = ln;
+                prev = ln;
+            }
+            list[k] = lane_head.?;
+            made += 1;
+        }
+        self.lanes = list;
+        std.debug.print("[lanes] {d} concurrent sequences ready\n", .{n});
+    }
+
+    fn initLane(self: *Engine) !*Engine {
+        const alloc = self.alloc;
+        const ln = try alloc.create(Engine);
+        errdefer alloc.destroy(ln);
+        ln.* = self.*;
+        ln.is_lane_clone = true;
+        ln.lanes = &.{};
+        ln.next_stage = null;
+        ln.owns_logits = true;
+        ln.handoff_x = &.{};
+        ln.pf_handoff = .{ &.{}, &.{} };
+        ln.pf_tokens = .{ &.{}, &.{} };
+        ln.pf_handoff_cur = 0;
+        ln.pf_thread = null;
+        ln.pf_err = null;
+        ln.tokens = .empty;
+        ln.ckpt_valid = false;
+        ln.ckpt_tokens = .empty;
+        ln.ckpt_gdn = null;
+        ln.ckpt_hist = null;
+        ln.ckpt_ple_dev = null;
+        ln.ckpt_ring_k = null;
+        ln.ckpt_ring_v = null;
+        ln.ckpt_logits = null;
+        ln.ctx_pool = .{ .{}, .{}, .{} };
+        ln.ctx_pool_clock = 0;
+        ln.asst_cache = @splat(.{});
+        ln.asst_cache_next = 0;
+        ln.pending = .empty;
+        ln.in_side_req = false;
+        ln.cancel_cb = null;
+        ln.vision_embeds = null;
+        ln.vision_cursor = 0;
+        ln.last_vision_hash = 0;
+        ln.req_vision_hash = 0;
+        ln.dprof = .{};
+        ln.prof = @splat(0);
+        ln.arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer ln.arena.deinit();
+        ln.sparse = try Sparse.init(alloc, ln.context);
+        errdefer ln.sparse.deinit();
+        ln.logits = try alloc.alloc(f32, g.vocab);
+        errdefer alloc.free(ln.logits);
+        ln.host_x = try ln.arena.allocator().alloc(f32, residual);
+
+        // Per-sequence device state. Scratch buffers (dev.x, batch.*, ...) stay shared with
+        // the primary: every user of them holds the device lock for the whole stage pass.
+        self.device.acquire();
+        defer self.device.release();
+        ln.gdn_state = try ln.device.allocDevice(g.gdn_layers * nstate * @sizeOf(f32));
+        ln.dev.history = try ln.device.allocDevice(g.gdn_layers * (g.conv_kernel - 1) * g.conv_width * @sizeOf(f32));
+        ln.ple_history_dev = try ln.device.allocDevice((g.conv_kernel - 1) * g.ple_order * residual * @sizeOf(f32));
+        for (ln.qsa_lo..ln.qsa_hi) |i| ln.qsa_kv[i] = try ln.allocQsaKv();
+        try ln.reset();
+        return ln;
+    }
+
+    fn allocQsaKv(self: *Engine) !QsaKvDev {
+        const kv_lay = self.kv_layout;
+        return .{
+            .sink_k = try self.device.allocDevice(kv_lay.sinkBytes()),
+            .sink_v = try self.device.allocDevice(kv_lay.sinkBytes()),
+            .ring_k = try self.device.allocDevice(kv_lay.ringBytes()),
+            .ring_v = try self.device.allocDevice(kv_lay.ringBytes()),
+            .k_codes = try self.device.allocDevice(@max(kv_lay.kCodesBytes(), 64)),
+            .v_codes = try self.device.allocDevice(@max(kv_lay.vCodesBytes(), 64)),
+            .k_scales = try self.device.allocDevice(@max(kv_lay.scalesBytes(), 64)),
+            .v_scales = try self.device.allocDevice(@max(kv_lay.scalesBytes(), 64)),
+            .k_mean_u = try self.device.allocDevice(@max(kv_lay.meanUBytes(), 64)),
+            .v_mean_u = try self.device.allocDevice(@max(kv_lay.meanUBytes(), 64)),
+            .k_mean_s = try self.device.allocDevice(@max(kv_lay.meanSBytes(), 64)),
+            .v_mean_s = try self.device.allocDevice(@max(kv_lay.meanSBytes(), 64)),
+        };
+    }
+
+    fn ownsLayer(self: *const Engine, l: usize) bool {
+        return l >= self.layer_lo and l < self.layer_hi;
+    }
+
+    /// Bytes of per-sequence VRAM state this stage needs for one extra lane.
+    fn seqStateBytes(self: *const Engine) usize {
+        const kv_lay = self.kv_layout;
+        const per_qsa = 2 * kv_lay.sinkBytes() + 2 * kv_lay.ringBytes() +
+            @max(kv_lay.kCodesBytes(), 64) + @max(kv_lay.vCodesBytes(), 64) + 2 * @max(kv_lay.scalesBytes(), 64) +
+            2 * @max(kv_lay.meanUBytes(), 64) + 2 * @max(kv_lay.meanSBytes(), 64);
+        return (self.qsa_hi - self.qsa_lo) * per_qsa +
+            g.gdn_layers * nstate * @sizeOf(f32) +
+            g.gdn_layers * (g.conv_kernel - 1) * g.conv_width * @sizeOf(f32) +
+            (g.conv_kernel - 1) * g.ple_order * residual * @sizeOf(f32);
+    }
+
+    fn load(self: *Engine, cache_slots: usize, pin: bool, l2_ram_gb: usize, vram_cap_mb: usize, reserve_dflash_mb: usize, spec: StageSpec) !void {
         _ = pin;
+        const n_owned = self.layer_hi - self.layer_lo;
+        const multi = spec.n_stages > 1;
 
         self.load_stage = try self.device.driver.allocHost(32 * 1024 * 1024, 4096);
         defer {
@@ -688,35 +930,23 @@ pub const Engine = struct {
         const base: TensorSource = .{ .prefix = "", .model = self };
         self.embedding = try base.info("token_embd.weight");
         if (self.embedding.rows() != g.vocab or self.embedding.cols() != g.hidden) return error.InvalidEmbedding;
-        self.embedding_data = try self.alloc.alloc(u8, @intCast(self.embedding.byte_size));
-        try self.direct_file.readAt(self.file.tensorFileOffset(self.embedding), self.embedding_data);
-        self.output = try base.matrix("output.weight", g.hidden, g.vocab);
-        self.head = try base.hyper("output_hc_", false);
+        if (self.layer_lo == 0) {
+            self.embedding_data = try self.alloc.alloc(u8, @intCast(self.embedding.byte_size));
+            try self.direct_file.readAt(self.file.tensorFileOffset(self.embedding), self.embedding_data);
+        }
+        if (self.layer_hi == g.layers) {
+            self.output = try base.matrix("output.weight", g.hidden, g.vocab);
+            self.head = try base.hyper("output_hc_", false);
+        }
         self.gdn_state = try self.device.allocDevice(g.gdn_layers * nstate * @sizeOf(f32));
 
         self.qsa_rows = @min(self.context, 262144);
         self.kv_layout = sealkv.LayerLayout.init(self.kv_mode, self.qsa_rows);
-        const kv_lay = self.kv_layout;
-        for (&self.qsa_kv) |*kv| {
-            kv.* = .{
-                .sink_k = try self.device.allocDevice(kv_lay.sinkBytes()),
-                .sink_v = try self.device.allocDevice(kv_lay.sinkBytes()),
-                .ring_k = try self.device.allocDevice(kv_lay.ringBytes()),
-                .ring_v = try self.device.allocDevice(kv_lay.ringBytes()),
-                .k_codes = try self.device.allocDevice(@max(kv_lay.kCodesBytes(), 64)),
-                .v_codes = try self.device.allocDevice(@max(kv_lay.vCodesBytes(), 64)),
-                .k_scales = try self.device.allocDevice(@max(kv_lay.scalesBytes(), 64)),
-                .v_scales = try self.device.allocDevice(@max(kv_lay.scalesBytes(), 64)),
-                .k_mean_u = try self.device.allocDevice(@max(kv_lay.meanUBytes(), 64)),
-                .v_mean_u = try self.device.allocDevice(@max(kv_lay.meanUBytes(), 64)),
-                .k_mean_s = try self.device.allocDevice(@max(kv_lay.meanSBytes(), 64)),
-                .v_mean_s = try self.device.allocDevice(@max(kv_lay.meanSBytes(), 64)),
-            };
-        }
+        for (self.qsa_lo..self.qsa_hi) |i| self.qsa_kv[i] = try self.allocQsaKv();
         self.qsa_q = try self.device.allocDevice(g.q_heads * g.head_dim * @sizeOf(f32));
         self.qsa_gate = try self.device.allocDevice(g.q_heads * g.head_dim * @sizeOf(f32));
         if (self.context > self.qsa_rows) {
-            self.qsa_sparse = try QsaStage.init(&self.device, self.context);
+            self.qsa_sparse = try QsaStage.init(self.device, self.context);
             const tail_bytes = kvq.chunk_rows * g.kv_heads * @sizeOf(kvq.Q8Row);
             self.qsa_sparse_tail_k = try self.device.allocDevice(tail_bytes);
             self.qsa_sparse_tail_v = try self.device.allocDevice(tail_bytes);
@@ -746,55 +976,64 @@ pub const Engine = struct {
         self.qsa_qg_dev = try self.device.allocDevice(g.q_heads * 2 * g.head_dim * f32_bytes);
         self.qsa_k_dev = try self.device.allocDevice(g.kv_heads * g.head_dim * f32_bytes);
         self.qsa_v_dev = try self.device.allocDevice(g.kv_heads * g.head_dim * f32_bytes);
-        const ple: TensorSource = .{ .prefix = "blk.1.", .model = self };
-        const ple_qn = try ple.values("ple_norm_query.weight", residual);
-        const ple_kn = try ple.values("ple_norm_key.weight", residual);
-        const ple_cn = try ple.values("ple_norm_conv.weight", residual);
-        const ple_cv = try ple.values("ple_conv1d.weight", residual * g.conv_kernel);
-        self.ple_weights = .{
-            .key = try ple.matrix("ple_key.weight", hidden, residual),
-            .value = try ple.matrix("ple_value.weight", hidden, hidden),
-            .query_norm = ple_qn,
-            .key_norm = ple_kn,
-            .conv_norm = ple_cn,
-            .conv = ple_cv,
-            .query_norm_dev = try self.deviceVec(ple_qn),
-            .key_norm_dev = try self.deviceVec(ple_kn),
-            .conv_norm_dev = try self.deviceVec(ple_cn),
-            .conv_dev = try self.deviceVec(ple_cv),
-        };
+        if (self.ownsLayer(g.ple_layer)) {
+            const ple: TensorSource = .{ .prefix = "blk.1.", .model = self };
+            const ple_qn = try ple.values("ple_norm_query.weight", residual);
+            const ple_kn = try ple.values("ple_norm_key.weight", residual);
+            const ple_cn = try ple.values("ple_norm_conv.weight", residual);
+            const ple_cv = try ple.values("ple_conv1d.weight", residual * g.conv_kernel);
+            self.ple_weights = .{
+                .key = try ple.matrix("ple_key.weight", hidden, residual),
+                .value = try ple.matrix("ple_value.weight", hidden, hidden),
+                .query_norm = ple_qn,
+                .key_norm = ple_kn,
+                .conv_norm = ple_cn,
+                .conv = ple_cv,
+                .query_norm_dev = try self.deviceVec(ple_qn),
+                .key_norm_dev = try self.deviceVec(ple_kn),
+                .conv_norm_dev = try self.deviceVec(ple_cn),
+                .conv_dev = try self.deviceVec(ple_cv),
+            };
+        }
 
         var avg_stride: usize = 0;
-        for (0..g.layers) |li| {
+        for (self.layer_lo..self.layer_hi) |li| {
             const lay_tmp = try pack.ExpertLayout.load(&self.file, li);
             avg_stride += lay_tmp.stride;
         }
-        const slot_est: usize = @max(avg_stride / g.layers, 1);
-        const est_fixed_after_kv = self.device.vram + (2160 + reserve_dflash_mb) * 1024 * 1024;
-        const plan = computeVramPlan(self.device.driver.vram_total_bytes, vram_cap_mb, est_fixed_after_kv, slot_est, cache_slots);
+        const slot_est: usize = @max(avg_stride / n_owned, 1);
+        // ~900 MiB of per-stage scratch (batch/macro buffers) + ~1260 MiB of non-expert layer
+        // weights spread over all layers; equals the historical 2160 MiB for a single GPU.
+        const fixed_mib: usize = 900 + (1260 * n_owned) / g.layers;
+        const lane_extra: usize = (@max(spec.lanes, 1) - 1) * self.seqStateBytes();
+        const est_fixed_after_kv = self.device.vram + (fixed_mib + reserve_dflash_mb) * 1024 * 1024 + lane_extra;
+        const requested_slots: usize = if (multi) (cache_slots * n_owned) / g.layers else cache_slots;
+        const plan = computeVramPlanLayers(self.device.driver.vram_total_bytes, vram_cap_mb, est_fixed_after_kv, slot_est, requested_slots, n_owned);
         const eff_cache_slots = plan.expert_slots;
         const total_vram_usize: usize = @intCast(self.device.driver.vram_total_bytes);
         if (total_vram_usize > 0) {
             self.device.cap = @min(total_vram_usize, plan.cap_bytes + 640 * 1024 * 1024);
         }
-        if (eff_cache_slots < cache_slots) {
+        if (eff_cache_slots < requested_slots) {
             std.debug.print("[vram-guard] clamped expert-slots {d} -> {d} for {d} ctx (WDDM cap {d} MiB / {d} MiB total)\n", .{
-                cache_slots, eff_cache_slots, self.qsa_rows, plan.cap_mib, total_vram_usize / (1024 * 1024),
+                requested_slots, eff_cache_slots, self.qsa_rows, plan.cap_mib, total_vram_usize / (1024 * 1024),
             });
         }
-        var ssm_index: usize = 0;
-        var qsa_index: usize = 0;
+        var ssm_index: usize = self.layer_lo - self.qsa_lo;
+        var qsa_index: usize = self.qsa_lo;
         var largest_slot: usize = 0;
         var lockable: usize = 0;
-        for (&self.layers, 0..) |*layer, l| {
+        for (self.layer_lo..self.layer_hi) |l| {
+            const layer = &self.layers[l];
+            const li = l - self.layer_lo;
             var name: [16]u8 = undefined;
             const source: TensorSource = .{ .prefix = try std.fmt.bufPrint(&name, "blk.{d}.", .{l}), .model = self };
             const layout = try pack.ExpertLayout.load(&self.file, l);
             const t = try source.info("expert_slots");
             if (t.ggml_type != .i8 or t.n_dims != 2 or t.cols() != layout.stride or t.rows() != g.experts)
                 return error.InvalidExpertShape;
-            const ways = eff_cache_slots / g.layers + @intFromBool(l < eff_cache_slots % g.layers);
-            const cache = try Cache.initDirect(&self.device, layout, self.file.tensorFileOffset(t), @intCast(l), ways);
+            const ways = eff_cache_slots / n_owned + @intFromBool(li < eff_cache_slots % n_owned);
+            const cache = try Cache.initDirect(self.device, layout, self.file.tensorFileOffset(t), @intCast(l), ways);
             self.expert_slots += cache.ways;
             largest_slot = @max(largest_slot, layout.stride);
             lockable += @intCast(t.byte_size);
@@ -815,16 +1054,18 @@ pub const Engine = struct {
             if (g.isQsa(l)) qsa_index += 1 else ssm_index += 1;
         }
 
-        const remaining_slots = g.layers * g.experts -| self.expert_slots;
+        const owned_experts = n_owned * g.experts;
+        const remaining_slots = owned_experts -| self.expert_slots;
         self.all_experts_resident = (remaining_slots == 0);
+        self.largest_slot = largest_slot;
         const eff_l2_gb: usize = if (self.all_experts_resident) 0 else l2_ram_gb;
         self.l2_cache = try direct_io.L2ExpertCache.init(self.alloc, eff_l2_gb, largest_slot, remaining_slots, &self.device.driver);
         self.l2_ready = true;
-        const cov_pct = @as(f64, @floatFromInt(@min(g.layers * g.experts, self.expert_slots + self.l2_cache.capacity))) * 100.0 / @as(f64, @floatFromInt(g.layers * g.experts));
+        const cov_pct = @as(f64, @floatFromInt(@min(owned_experts, self.expert_slots + self.l2_cache.capacity))) * 100.0 / @as(f64, @floatFromInt(owned_experts));
         const ple_mib = self.ple_cache.data.len / (1024 * 1024);
         if (self.all_experts_resident) {
             std.debug.print("[direct-io] Full-VRAM resident mode: {d}/{d} experts in VRAM (0 GiB L2 RAM) | PLE cache: {d} MiB\n", .{
-                self.expert_slots, g.layers * g.experts, ple_mib,
+                self.expert_slots, owned_experts, ple_mib,
             });
         } else {
             std.debug.print("[direct-io] Exclusive L1+L2: {d} VRAM + {d} RAM ({d:.2} GiB) = {d:.1}% model in memory | PLE cache: {d} MiB\n", .{
@@ -897,8 +1138,9 @@ pub const Engine = struct {
         @memset(self.host_mailbox.?[0..4096], 0);
         self.host_cpu_out = try self.device.driver.allocHost(g.layers * hidden * f32_bytes, 64);
 
-        var infos: [g.layers]gpu.LayerMoEInfo = undefined;
-        for (&self.layers, 0..) |*layer, l| {
+        var infos: [g.layers]gpu.LayerMoEInfo = std.mem.zeroes([g.layers]gpu.LayerMoEInfo);
+        for (self.layer_lo..self.layer_hi) |l| {
+            const layer = &self.layers[l];
             const lay = layer.cache.layout;
             infos[l] = .{
                 .cache_base = @intFromPtr(layer.cache.memory),
@@ -920,7 +1162,8 @@ pub const Engine = struct {
 
     pub fn syncSlotMap(self: *Engine) !void {
         const missing_u16 = std.math.maxInt(u16);
-        for (&self.layers, 0..) |*layer, l| {
+        for (self.layer_lo..self.layer_hi) |l| {
+            const layer = &self.layers[l];
             for (0..g.experts) |e| {
                 const slot = layer.cache.map[e];
                 self.vram_slot_map_host[l * g.experts + e] = if (slot == missing_u16) -1 else @intCast(slot);
@@ -934,7 +1177,8 @@ pub const Engine = struct {
     fn loadArena(self: *Engine) !void {
         const a = self.arena.allocator();
         self.table_host = try a.alloc(gpu.Expert, g.layers * (g.experts + 1));
-        for (&self.usm_chunks, 0..) |*chunk, l| {
+        for (self.layer_lo..self.layer_hi) |l| {
+            const chunk = &self.usm_chunks[l];
             const layer = &self.layers[l];
             const src = layer.cache.source;
             chunk.* = try self.device.driver.allocHostUsm(src.len);
@@ -951,7 +1195,8 @@ pub const Engine = struct {
     }
 
     pub fn buildTable(self: *Engine) void {
-        for (&self.layers, 0..) |*layer, l| {
+        for (self.layer_lo..self.layer_hi) |l| {
+            const layer = &self.layers[l];
             const layout = layer.cache.layout;
             const shared = layer.shared;
             for (0..g.experts) |e| {
@@ -981,6 +1226,12 @@ pub const Engine = struct {
     }
 
     pub fn setUsmActive(self: *Engine, on: bool) void {
+        if (self.next_stage) |nx| {
+            self.drainPipeline() catch {};
+            nx.setUsmActive(on);
+        }
+        self.device.acquire();
+        defer self.device.release();
         const next = on and self.usm;
         if (!next and self.pending.items.len > 0) {
             self.device.driver.copyBatchWait() catch {};
@@ -1015,7 +1266,8 @@ pub const Engine = struct {
             self.pending.clearRetainingCapacity();
         }
         const ids: [*]const i32 = @ptrCast(@alignCast(self.route_host));
-        for (&self.layers, 0..) |*layer, l| {
+        for (self.layer_lo..self.layer_hi) |l| {
+            const layer = &self.layers[l];
             for (0..g.routed) |k| {
                 const e: usize = @intCast(ids[l * (g.routed + 1) + k]);
                 if (layer.cache.touch(e)) |promo| {
@@ -1045,13 +1297,14 @@ pub const Engine = struct {
         }
     }
 
-    pub fn preloadExperts(self: *Engine) !void {
+    pub fn preloadExperts(self: *Engine) anyerror!void {
         if (self.all_experts_resident) {
             try self.preloadL1();
         } else {
             try self.preloadL1Partial();
             try self.preloadL2();
         }
+        if (self.next_stage) |nx| try nx.preloadExperts();
     }
 
     pub fn preloadL1Partial(self: *Engine) !void {
@@ -1064,7 +1317,7 @@ pub const Engine = struct {
         var total_bytes: u64 = 0;
         var burst_idx: usize = 0;
 
-        for (0..g.layers) |li| {
+        for (self.layer_lo..self.layer_hi) |li| {
             const lc = &self.layers[li].cache;
             const limit = @min(lc.ways, g.experts);
             if (limit == 0) continue;
@@ -1119,7 +1372,7 @@ pub const Engine = struct {
         var total_bytes: u64 = 0;
         var burst_idx: usize = 0;
 
-        for (0..g.layers) |li| {
+        for (self.layer_lo..self.layer_hi) |li| {
             const lc = &self.layers[li].cache;
             const stride = lc.layout.stride;
             var eid: usize = 0;
@@ -1157,7 +1410,7 @@ pub const Engine = struct {
         const dt = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t0.nanoseconds)) / 1e9;
         const gb = @as(f64, @floatFromInt(total_bytes)) / (1024 * 1024 * 1024);
         std.debug.print("[direct-io] Preloaded {d}/{d} L1 VRAM experts ({d:.2} GiB) in {d:.1}s ({d:.2} GiB/s) — 100% GPU-resident\n", .{
-            loaded, g.layers * g.experts, gb, dt, if (dt > 0) gb / dt else 0,
+            loaded, (self.layer_hi - self.layer_lo) * g.experts, gb, dt, if (dt > 0) gb / dt else 0,
         });
     }
 
@@ -1173,7 +1426,7 @@ pub const Engine = struct {
         var slots: [stage_batch]usize = undefined;
         var batch_n: usize = 0;
 
-        for (0..g.layers) |li| {
+        for (self.layer_lo..self.layer_hi) |li| {
             const lc = &self.layers[li].cache;
             const stride = lc.layout.stride;
 
@@ -1227,7 +1480,8 @@ pub const Engine = struct {
     }
 
     pub fn loadDflash(self: *Engine, path: []const u8) !void {
-        const df = try dflash_mod.DFlash2.load(self.io, self.alloc, &self.device, path);
+        if (self.next_stage != null or self.layer_lo != 0) return error.DflashMultiGpuUnsupported;
+        const df = try dflash_mod.DFlash2.load(self.io, self.alloc, self.device, path);
         self.dflash = df;
         const f32b = @sizeOf(f32);
         const B = dflash_mod.block_size;
@@ -1245,18 +1499,17 @@ pub const Engine = struct {
         self.verify_qsa_stage_v = try self.device.allocDevice(g.qsa_layers * B * g.kv_heads * g.head_dim * @sizeOf(f16));
         self.verify_logits_dev = try self.device.allocDevice(B * g.vocab * f32b);
         self.verify_logits_host = try self.alloc.alloc(f32, B * g.vocab);
-        const topk_elems = B * dflash_mod.topk_chunks * dflash_mod.selector_top_k;
-        self.verify_topk_ids_dev = try self.device.allocDevice(topk_elems * @sizeOf(u32));
-        self.verify_topk_vals_dev = try self.device.allocDevice(topk_elems * f32b);
-        self.verify_topk_ids_pin = try self.device.driver.allocHost(topk_elems * @sizeOf(u32), 64);
-        self.verify_topk_vals_pin = try self.device.driver.allocHost(topk_elems * f32b, 64);
-        const max_tasks = B * (g.routed + 1);
-        self.verify_tasks_dev = try self.device.allocDevice(max_tasks * @sizeOf(gpu.MoeTileTask));
-        self.verify_tasks_pin = try self.device.driver.allocHost(max_tasks * @sizeOf(gpu.MoeTileTask), 64);
-        self.verify_act_pin = try self.device.driver.allocHost(B * (hidden / 32) * @sizeOf(quant.ActQ8_32Cpu), 64);
     }
 
-    pub fn reset(self: *Engine) !void {
+    pub fn reset(self: *Engine) anyerror!void {
+        try self.drainPipeline();
+        try self.resetLocal();
+        if (self.next_stage) |nx| try nx.reset();
+    }
+
+    fn resetLocal(self: *Engine) !void {
+        self.device.acquire();
+        defer self.device.release();
         self.miss_freq = @splat(@splat(0));
         self.dprof = .{};
         self.decode_tok_counter = 0;
@@ -1272,7 +1525,6 @@ pub const Engine = struct {
         try self.device.zero(self.gdn_state, g.gdn_layers * nstate * @sizeOf(f32));
         try self.device.zero(self.dev.history, g.gdn_layers * (g.conv_kernel - 1) * g.conv_width * @sizeOf(f32));
         try self.device.zero(self.ple_history_dev, (g.conv_kernel - 1) * g.ple_order * residual * @sizeOf(f32));
-
     }
 
     pub const SideState = context_pool.SideState;
@@ -1292,9 +1544,12 @@ pub const Engine = struct {
 
     pub fn stats(self: *const Engine) Stats {
         var s: Stats = .{ .hits = 0, .misses = 0 };
-        for (&self.layers) |*layer| {
-            s.hits += layer.cache.hits;
-            s.misses += layer.cache.misses;
+        var st: ?*const Engine = self;
+        while (st) |e| : (st = e.next_stage) {
+            for (e.layers[e.layer_lo..e.layer_hi]) |*layer| {
+                s.hits += layer.cache.hits;
+                s.misses += layer.cache.misses;
+            }
         }
         return s;
     }
@@ -1313,14 +1568,14 @@ pub const Engine = struct {
             (@as(gguf.GgmlType, @fromBackingInt(@intCast(h.up.codec))) == .q8_xe2);
         if (fast_hc) {
             try self.device.hcDownInjectSilu(h.down, h.inject, self.dev.norm, self.dev.low, inject, g.rank, g.streams, residual);
-            try self.device.hcUpReduceQ8Xe2(h.up, self.dev.low, self.dev.norm, out, hidden, g.rank);
+            try self.device.hcUpFusedQ8Xe2(h.up, self.dev.low, self.dev.gates, residual, g.rank);
         } else {
             try self.device.projectAct(h.down, self.dev.norm, residual, self.dev.low, g.rank);
             if (h.inject) |w| try self.device.projectAct(w, self.dev.norm, residual, inject, g.streams);
             try self.device.hcPrepareQ8(self.dev.low, inject, g.rank, g.streams);
             try self.device.projectAct(h.up, self.dev.low, g.rank, self.dev.gates, residual);
-            try self.device.hcReduceQ8(self.dev.norm, self.dev.gates, out, hidden, g.streams);
         }
+        try self.device.hcReduceQ8(self.dev.norm, self.dev.gates, out, hidden, g.streams);
     }
 
     pub fn scatterMixDevice(self: *Engine, h: Hc, x: [*]u8, upd: [*]const u8, out: [*]u8, inject: [*]u8) !void {
@@ -1330,14 +1585,14 @@ pub const Engine = struct {
             (@as(gguf.GgmlType, @fromBackingInt(@intCast(h.up.codec))) == .q8_xe2);
         if (fast_hc) {
             try self.device.hcDownInjectSilu(h.down, h.inject, self.dev.norm, self.dev.low, inject, g.rank, g.streams, residual);
-            try self.device.hcUpReduceQ8Xe2(h.up, self.dev.low, self.dev.norm, out, hidden, g.rank);
+            try self.device.hcUpFusedQ8Xe2(h.up, self.dev.low, self.dev.gates, residual, g.rank);
         } else {
             try self.device.projectAct(h.down, self.dev.norm, residual, self.dev.low, g.rank);
             if (h.inject) |w| try self.device.projectAct(w, self.dev.norm, residual, inject, g.streams);
             try self.device.hcPrepareQ8(self.dev.low, inject, g.rank, g.streams);
             try self.device.projectAct(h.up, self.dev.low, g.rank, self.dev.gates, residual);
-            try self.device.hcReduceQ8(self.dev.norm, self.dev.gates, out, hidden, g.streams);
         }
+        try self.device.hcReduceQ8(self.dev.norm, self.dev.gates, out, hidden, g.streams);
     }
 
     fn recurrenceDevice(self: *Engine, w: Gdn, pos: usize) !void {
@@ -1393,6 +1648,7 @@ pub const Engine = struct {
             }
             try self.device.sealkvPrepAppend(self.qsa_qg_dev, self.qsa_k_dev, self.qsa_v_dev, w.q_norm_dev, w.k_norm_dev, self.qsa_q, self.qsa_gate, kv, pos);
             try self.device.sealkvDecode(kv, self.kv_layout, self.qsa_q, self.qsa_gate, d.y, pos);
+            try self.device.quantAct(d.y, g.q_heads * g.head_dim);
             try self.device.projectAct(w.output, d.y, g.q_heads * g.head_dim, d.update, hidden);
             return;
         }
@@ -1473,7 +1729,7 @@ pub const Engine = struct {
         self.mark(&self.moe_clock, 12);
         const routes = ops.route(@ptrCast(&scratch[0]));
         var entries: [g.routed + 1]gpu.Expert = undefined;
-        var batch = layer.cache.beginBatch(&self.device, self.staging.?, &self.l2_cache, &self.direct_file);
+        var batch = layer.cache.beginBatch(self.device, self.staging.?, &self.l2_cache, &self.direct_file);
         for (routes, entries[0..g.routed]) |route, *e| {
             const occupied = try batch.get(route.id);
             const l = layer.cache.layout;
@@ -1514,40 +1770,16 @@ pub const Engine = struct {
         const p_on = self.profile_detail;
         if (i == g.ple_layer) {
             const tp0 = if (p_on) Io.Clock.awake.now(self.io) else clock.*;
+            var emb: [hidden]f32 = undefined;
             const p = self.ple_weights;
             defer self.mark(clock, 1);
-            if (!self.usm_ready or !self.qsa_gpu) {
-                var emb: [hidden]f32 = undefined;
-                try self.ple.readCached(&self.ple_cache, token, self.tokens.items, &emb);
-                try self.device.uploadBytes(self.ple_emb_dev, std.mem.sliceAsBytes(&emb));
-            }
-            if (self.batched_decode) {
-                try self.device.driver.beginDecodeBatch(i);
-                const ple_off = residual * @sizeOf(f32);
-                try self.device.driver.copyQueued(self.ple_emb_dev, self.device.host.? + ple_off, hidden * @sizeOf(f32));
-                if (self.pending_cpu_out_layer) |pl| {
-                    const prev_host = self.host_cpu_out.? + pl * hidden * @sizeOf(f32);
-                    try self.device.driver.copyQueued(self.dev.update, prev_host, hidden * @sizeOf(f32));
-                    try self.device.scatterDevice(self.dev.x, self.dev.update, self.dev.inject);
-                    self.pending_cpu_out_layer = null;
-                }
-            }
+            try self.ple.readCached(&self.ple_cache, token, self.tokens.items, &emb);
+            try self.device.uploadBytes(self.ple_emb_dev, std.mem.sliceAsBytes(&emb));
             try self.device.quantAct(self.ple_emb_dev, hidden);
             try self.device.projectAct(p.key, self.ple_emb_dev, hidden, self.ple_key_dev, residual);
             try self.device.projectAct(p.value, self.ple_emb_dev, hidden, self.ple_val_dev, hidden);
             try self.device.plePostDevice(self.dev.x, self.ple_key_dev, self.ple_val_dev, p.key_norm_dev, p.query_norm_dev, p.conv_norm_dev, p.conv_dev, self.ple_history_dev, pos);
             if (p_on) self.dprof.ple_ns += @intCast(tp0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
-        } else if (self.batched_decode) {
-            try self.device.driver.beginDecodeBatch(i);
-            if (i == 0) {
-                try self.device.driver.copyQueued(self.dev.x, self.device.host.?, residual * @sizeOf(f32));
-            }
-            if (self.pending_cpu_out_layer) |pl| {
-                const prev_host = self.host_cpu_out.? + pl * hidden * @sizeOf(f32);
-                try self.device.driver.copyQueued(self.dev.update, prev_host, hidden * @sizeOf(f32));
-                try self.device.scatterDevice(self.dev.x, self.dev.update, self.dev.inject);
-                self.pending_cpu_out_layer = null;
-            }
         }
         const th0 = if (p_on) Io.Clock.awake.now(self.io) else clock.*;
         try self.mixDevice(layer.attn, self.dev.x, self.dev.input, self.dev.inject);
@@ -1587,6 +1819,20 @@ pub const Engine = struct {
     }
 
     pub fn forward(self: *Engine, token: u32, want_logits: bool) !void {
+        try self.drainPipeline();
+        try self.forwardStage(token, want_logits, null);
+    }
+
+    fn forwardStage(self: *Engine, token: u32, want_logits: bool, x_in: ?[]const f32) anyerror!void {
+        {
+            self.device.acquire();
+            defer self.device.release();
+            try self.forwardLocal(token, want_logits, x_in);
+        }
+        if (self.next_stage) |nx| try nx.forwardStage(token, want_logits, self.handoff_x);
+    }
+
+    fn forwardLocal(self: *Engine, token: u32, want_logits: bool, x_in: ?[]const f32) !void {
         var clock = Io.Clock.awake.now(self.io);
         const tok_t0 = clock;
         const p_on = self.profile_detail;
@@ -1596,90 +1842,35 @@ pub const Engine = struct {
         if (pos == self.context) return error.ContextFull;
         try self.tokens.ensureUnusedCapacity(self.alloc, 1);
         const xh = self.host_x;
-        if (self.vision_embeds) |ve| if (self.image_pad_id == token and (self.vision_cursor + 1) * hidden <= ve.len) {
-            @memcpy(xh[0..hidden], ve[self.vision_cursor * hidden ..][0..hidden]);
-            self.vision_cursor += 1;
+        if (x_in) |xs| {
+            try self.device.uploadBytes(self.dev.x, std.mem.sliceAsBytes(xs[0..residual]));
         } else {
-            const t = self.embedding;
-            const raw = self.embedding_data;
-            const row = t.ggml_type.rowBytes(hidden);
-            quant.dequantRowScalar(t.ggml_type, raw[token * row ..][0..row], xh[0..hidden]);
-        } else {
-            const t = self.embedding;
-            const raw = self.embedding_data;
-            const row = t.ggml_type.rowBytes(hidden);
-            quant.dequantRowScalar(t.ggml_type, raw[token * row ..][0..row], xh[0..hidden]);
-        }
-        const use_batched = self.prefer_batched_decode and self.usm_ready and !(self.all_experts_resident and self.l1_preloaded);
-        for (1..g.streams) |stream| @memcpy(xh[stream * hidden ..][0..hidden], xh[0..hidden]);
-        if (self.usm_ready and self.qsa_gpu) {
-            // Stage token embedding + layer-1 PLE embedding into pinned host USM (0 copySync stalls on both BMG and ACM!)
-            const x_bytes = std.mem.sliceAsBytes(xh);
-            @memcpy(self.device.host.?[0..x_bytes.len], x_bytes);
-            if (!use_batched) {
-                try self.device.driver.copyQueued(self.dev.x, self.device.host.?, x_bytes.len);
+            if (self.vision_embeds) |ve| if (self.image_pad_id == token and (self.vision_cursor + 1) * hidden <= ve.len) {
+                @memcpy(xh[0..hidden], ve[self.vision_cursor * hidden ..][0..hidden]);
+                self.vision_cursor += 1;
+            } else {
+                const t = self.embedding;
+                const raw = self.embedding_data;
+                const row = t.ggml_type.rowBytes(hidden);
+                quant.dequantRowScalar(t.ggml_type, raw[token * row ..][0..row], xh[0..hidden]);
+            } else {
+                const t = self.embedding;
+                const raw = self.embedding_data;
+                const row = t.ggml_type.rowBytes(hidden);
+                quant.dequantRowScalar(t.ggml_type, raw[token * row ..][0..row], xh[0..hidden]);
             }
-            if (p_on) self.dprof.emb_ns += @intCast(tok_t0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
-            self.mark(&clock, 0);
-            const tp0 = if (p_on) Io.Clock.awake.now(self.io) else clock;
-            var ple_emb: [hidden]f32 = undefined;
-            try self.ple.readCached(&self.ple_cache, token, self.tokens.items, &ple_emb);
-            const ple_bytes = std.mem.sliceAsBytes(&ple_emb);
-            const ple_off = x_bytes.len;
-            @memcpy(self.device.host.?[ple_off..][0..ple_bytes.len], ple_bytes);
-            if (!use_batched) {
-                try self.device.driver.copyQueued(self.ple_emb_dev, self.device.host.? + ple_off, ple_bytes.len);
-            }
-            if (p_on) self.dprof.ple_ns += @intCast(tp0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
-        } else {
+            for (1..g.streams) |stream| @memcpy(xh[stream * hidden ..][0..hidden], xh[0..hidden]);
             try self.device.uploadBytes(self.dev.x, std.mem.sliceAsBytes(xh));
-            if (p_on) self.dprof.emb_ns += @intCast(tok_t0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
-            self.mark(&clock, 0);
         }
+        if (p_on) self.dprof.emb_ns += @intCast(tok_t0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
+        self.mark(&clock, 0);
 
-        self.batched_decode = use_batched;
-        self.pending_cpu_out_layer = null;
-        defer {
-            self.batched_decode = false;
-            self.pending_cpu_out_layer = null;
-            self.device.driver.active_cl = self.device.driver.imm_compute;
-        }
+        for (self.layer_lo..self.layer_hi) |i| try self.runSingleLayer(i, token, pos, &clock);
 
-        for (0..g.layers) |i| try self.runSingleLayer(i, token, pos, &clock);
-
-        var slot_map_dirty = false;
-        const can_promote = self.usm_ready and !(self.all_experts_resident and self.l1_preloaded);
-
-        if (use_batched) {
-            const thead0 = if (p_on) Io.Clock.awake.now(self.io) else clock;
-            try self.device.driver.beginDecodeBatch(g.layers);
-            if (self.pending_cpu_out_layer) |pl| {
-                const prev_host = self.host_cpu_out.? + pl * hidden * @sizeOf(f32);
-                try self.device.driver.copyQueued(self.dev.update, prev_host, hidden * @sizeOf(f32));
-                try self.device.scatterDevice(self.dev.x, self.dev.update, self.dev.inject);
-                self.pending_cpu_out_layer = null;
-            }
-            if (want_logits) {
-                try self.mixDevice(self.head, self.dev.x, self.dev.input, self.dev.inject);
-                const head_codec: gguf.GgmlType = @fromBackingInt(@intCast(self.output.codec));
-                if (head_codec == .q6_k or head_codec == .q4_xe2 or head_codec == .q8_xe2)
-                    try self.device.projectHead(self.output, hidden, g.vocab, self.device.result)
-                else
-                    try self.device.projectAct(self.output, self.dev.input, hidden, self.device.result, g.vocab);
-                try self.device.driver.copyQueued(self.device.host.?, self.device.result, std.mem.sliceAsBytes(self.logits).len);
-            }
-            try self.device.driver.submitDecodeBatch(g.layers);
-            if (can_promote and self.pending.items.len > 0) {
-                slot_map_dirty = try self.completePendingPromotions(p_on, clock) or slot_map_dirty;
-            }
-            try self.device.driver.syncCompute();
-            if (want_logits) {
-                const dst_bytes = std.mem.sliceAsBytes(self.logits);
-                @memcpy(dst_bytes, self.device.host.?[0..dst_bytes.len]);
-                self.device.syncs += 1;
-                if (p_on) self.dprof.head_ns += @intCast(thead0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
-                self.mark(&clock, 7);
-            }
+        if (self.next_stage != null) {
+            // Pipeline hand-off: the residual stream (4 x 2048 f32 = 32 KiB) is all the
+            // next stage needs; every layer's MoE scatters back into dev.x.
+            try self.device.readBytes(std.mem.sliceAsBytes(self.handoff_x), self.dev.x);
         } else if (want_logits) {
             const thead0 = if (p_on) Io.Clock.awake.now(self.io) else clock;
             try self.mixDevice(self.head, self.dev.x, self.dev.input, self.dev.inject);
@@ -1688,25 +1879,38 @@ pub const Engine = struct {
                 try self.device.projectHead(self.output, hidden, g.vocab, self.device.result)
             else
                 try self.device.projectAct(self.output, self.dev.input, hidden, self.device.result, g.vocab);
-            // Overlap previous token's L1/L2 copy-engine wait + evicted RAM install with GPU LM-head compute (~1.4ms)!
-            if (can_promote and self.pending.items.len > 0) {
-                slot_map_dirty = try self.completePendingPromotions(p_on, clock) or slot_map_dirty;
-            }
             try self.device.readBytes(std.mem.sliceAsBytes(self.logits), self.device.result);
             if (p_on) self.dprof.head_ns += @intCast(thead0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
             self.mark(&clock, 7);
         }
         if (self.usm_ready) {
-            if (!want_logits and !use_batched) {
-                if (can_promote and self.pending.items.len > 0) {
-                    slot_map_dirty = try self.completePendingPromotions(p_on, clock) or slot_map_dirty;
-                }
-                try self.device.driver.syncImm();
-            }
+            if (!want_logits) try self.device.driver.syncImm();
             if (!(self.all_experts_resident and self.l1_preloaded)) {
+                var slot_map_dirty = false;
+                const tpw0 = if (p_on) Io.Clock.awake.now(self.io) else clock;
+
                 if (self.pending.items.len > 0) {
-                    slot_map_dirty = try self.completePendingPromotions(p_on, clock) or slot_map_dirty;
+                    try self.device.driver.copyBatchWait();
+                    for (self.pending.items) |p| {
+                        const lc = &self.layers[p.layer].cache;
+                        if (lc.owner[p.slot] == std.math.maxInt(u16) and lc.map[p.expert] == std.math.maxInt(u16)) {
+                            lc.owner[p.slot] = p.expert;
+                            lc.map[p.expert] = p.slot;
+                            lc.tick +%= 1;
+                            lc.stamps[p.slot] = lc.tick;
+                            self.l2_cache.evictIfPresent(p.layer, p.expert);
+                            if (p.evicted != std.math.maxInt(u16)) {
+                                if (self.batch.host_stage[1]) |hs1| {
+                                    const ev_bytes = (hs1 + @as(usize, p.stage_idx) * lc.layout.stride)[0..lc.layout.stride];
+                                    self.l2_cache.installEvicted(p.layer, p.evicted, ev_bytes);
+                                }
+                            }
+                            slot_map_dirty = true;
+                        }
+                    }
+                    self.pending.clearRetainingCapacity();
                 }
+                if (p_on) self.dprof.prom_wait_ns += @intCast(tpw0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
                 const tps0 = if (p_on) Io.Clock.awake.now(self.io) else clock;
 
                 const missing_u16 = std.math.maxInt(u16);
@@ -1801,47 +2005,6 @@ pub const Engine = struct {
         self.tokens.appendAssumeCapacity(token);
     }
 
-    fn completePendingPromotions(self: *Engine, p_on: bool, clock: Io.Timestamp) !bool {
-        const tpw0 = if (p_on) Io.Clock.awake.now(self.io) else clock;
-        var dirty = false;
-        try self.device.driver.copyBatchWait();
-        for (self.pending.items) |p| {
-            const lc = &self.layers[p.layer].cache;
-            if (lc.owner[p.slot] == std.math.maxInt(u16) and lc.map[p.expert] == std.math.maxInt(u16)) {
-                lc.owner[p.slot] = p.expert;
-                lc.map[p.expert] = p.slot;
-                lc.tick +%= 1;
-                lc.stamps[p.slot] = lc.tick;
-                const freed_slot = self.l2_cache.evictAndGetSlot(p.layer, p.expert);
-                if (p.evicted != std.math.maxInt(u16)) {
-                    if (self.batch.host_stage[1]) |hs1| {
-                        const ev_bytes = (hs1 + @as(usize, p.stage_idx) * lc.layout.stride)[0..lc.layout.stride];
-                        self.l2_cache.installEvictedAt(p.layer, p.evicted, ev_bytes, freed_slot);
-                    }
-                }
-                dirty = true;
-            }
-        }
-        self.pending.clearRetainingCapacity();
-        if (p_on) self.dprof.prom_wait_ns += @intCast(tpw0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
-        return dirty;
-    }
-
-    inline fn isXe2Codec(codec: u32) bool {
-        const c: gguf.GgmlType = @fromBackingInt(@intCast(codec));
-        return c == .q4_xe2 or c == .q8_xe2;
-    }
-
-    inline fn layerIsXe2MoE(layer: *const Layer) bool {
-        const lay = layer.cache.layout;
-        return (lay.codec[0] == .q4_xe2 or lay.codec[0] == .q8_xe2) and
-            (lay.codec[1] == .q4_xe2 or lay.codec[1] == .q8_xe2) and
-            (lay.codec[2] == .q4_xe2 or lay.codec[2] == .q8_xe2) and
-            isXe2Codec(layer.shared.gate.codec) and
-            isXe2Codec(layer.shared.up.codec) and
-            isXe2Codec(layer.shared.down.codec);
-    }
-
     fn moeDeviceResident(self: *Engine, layer: *Layer, layer_index: usize, x: [*]const u8, res_x: [*]u8, inject: [*]const u8) !void {
         const p_on = self.profile_detail;
         const tm0 = if (p_on) Io.Clock.awake.now(self.io) else self.moe_clock;
@@ -1860,7 +2023,7 @@ pub const Engine = struct {
         }
         const info_ptr = self.layer_moe_info_dev + layer_index * @sizeOf(gpu.LayerMoEInfo);
         try self.device.routerTop8Resident(base, base + g.experts * @sizeOf(f32), info_ptr, self.dev_hybrid_experts, self.dev_route_pkt);
-        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject, layerIsXe2MoE(layer));
+        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject);
         layer.cache.hits += g.routed;
         if (p_on) self.dprof.moe_enq_ns += @intCast(tm0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
     }
@@ -1889,9 +2052,6 @@ pub const Engine = struct {
         const expected_seq = self.decode_seq;
         const mb = self.host_mailbox.?;
         const xq_u32_cnt: u32 = @intCast(((hidden / 32) * @sizeOf(quant.ActQ8_32Cpu)) / 4);
-        // On Alchemist (batched_decode), zeEventHostSynchronize adds ~70-90us WDDM KMD round-trip per layer (~3.2ms/tok).
-        // Polling the system-scope atomic sequence in pinned host_mb wakes up in ~1-2us via PCIe posted write!
-        const use_route_event = !self.batched_decode;
         try self.device.routerTop8Hybrid(
             base,
             base + g.experts * @sizeOf(f32),
@@ -1902,29 +2062,21 @@ pub const Engine = struct {
             mb,
             xq_u32_cnt,
             expected_seq,
-            use_route_event,
         );
 
-        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject, layerIsXe2MoE(layer));
-        if (self.batched_decode) {
-            try self.device.driver.submitDecodeBatch(layer_index);
-        }
+        try self.device.expertBatchHybridScatter(self.dev_hybrid_experts, self.dev_route_pkt, res_x, inject);
 
         const tm1 = if (p_on) Io.Clock.awake.now(self.io) else tm0;
         if (p_on) self.dprof.moe_enq_ns += @intCast(tm0.durationTo(tm1).nanoseconds);
 
-        if (use_route_event) {
-            try self.device.driver.waitRouteEvent();
-        } else {
-            const seq_ptr: *align(4) u32 = @ptrCast(@alignCast(mb + 2752));
-            var spins: u32 = 0;
-            while (@atomicLoad(u32, seq_ptr, .acquire) != expected_seq) {
-                std.atomic.spinLoopHint();
-                spins += 1;
-                if (spins == 50_000_000) {
-                    if (self.batched_decode) try self.device.driver.syncCompute() else try self.device.driver.syncImm();
-                    break;
-                }
+        const seq_ptr: *align(4) u32 = @ptrCast(@alignCast(mb + 2752));
+        var spins: u32 = 0;
+        while (@atomicLoad(u32, seq_ptr, .acquire) != expected_seq) {
+            std.atomic.spinLoopHint();
+            spins += 1;
+            if (spins == 50_000_000) {
+                try self.device.driver.syncImm();
+                break;
             }
         }
 
@@ -1988,12 +2140,8 @@ pub const Engine = struct {
         const cpu_bytes = std.mem.sliceAsBytes(cpu_out);
         const layer_out_host = self.host_cpu_out.? + layer_index * hidden * @sizeOf(f32);
         @memcpy(layer_out_host[0..cpu_bytes.len], cpu_bytes);
-        if (self.batched_decode) {
-            self.pending_cpu_out_layer = layer_index;
-        } else {
-            try self.device.driver.copyQueued(self.dev.update, layer_out_host, cpu_bytes.len);
-            try self.device.scatterDevice(res_x, self.dev.update, inject);
-        }
+        try self.device.driver.copyQueued(self.dev.update, layer_out_host, cpu_bytes.len);
+        try self.device.scatterDevice(res_x, self.dev.update, inject);
         if (p_on) self.dprof.moe_d2d_ns += @intCast(tm6.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
     }
 
@@ -2014,12 +2162,9 @@ pub const Engine = struct {
     pub const readPleBatch = prefill.readPleBatch;
     pub const stageExpertsBurst = prefill.stageExpertsBurst;
     pub const forwardPrefillBatch = prefill.forwardPrefillBatch;
-    pub const MacroScratch = prefill.MacroScratch;
     pub const forwardPrefillMacro = prefill.forwardPrefillMacro;
-    pub const forwardPrefillMacroWithScratch = prefill.forwardPrefillMacroWithScratch;
 
     pub const verifyBlock = speculative.verifyBlock;
-    pub const verifyBlockFullLogits = speculative.verifyBlockFullLogits;
     pub const commitVerify = speculative.commitVerify;
 
     pub const SubblockDump = struct {
@@ -2029,6 +2174,7 @@ pub const Engine = struct {
     };
 
     pub fn runSingleDiag(self: *Engine, tokens: []const u32, hybrid: bool) !SubblockDump {
+        if (self.layer_lo != 0 or self.layer_hi < 4) return error.InvalidSplit;
         try self.reset();
         self.setUsmActive(hybrid);
         var dump: SubblockDump = .{};
@@ -2086,139 +2232,6 @@ pub const Engine = struct {
         return dump;
     }
 
-    pub fn printDecodeGpuDiag(self: *Engine, token: u32) !void {
-        const pos = self.tokens.items.len;
-        if (pos >= self.context or token >= g.vocab) return;
-        const ts0 = Io.Clock.awake.now(self.io);
-        for (0..50) |_| {
-            try self.device.driver.fillZero(self.device.driver.imm_compute, self.device.result, 64);
-            try self.device.driver.syncImm();
-        }
-        const sync_ms = @as(f64, @floatFromInt(ts0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds)) / (50.0 * 1e6);
-
-        const xh = self.host_x;
-        const t_emb = self.embedding;
-        const row = t_emb.ggml_type.rowBytes(hidden);
-        quant.dequantRowScalar(t_emb.ggml_type, self.embedding_data[token * row ..][0..row], xh[0..hidden]);
-        for (1..g.streams) |stream| @memcpy(xh[stream * hidden ..][0..hidden], xh[0..hidden]);
-        try self.device.uploadBytes(self.dev.x, std.mem.sliceAsBytes(xh));
-
-        var hc_att_ns: i128 = 0;
-        var gdn_ns: i128 = 0;
-        var qsa_ns: i128 = 0;
-        var hc_ffn_ns: i128 = 0;
-        var rtr_ns: i128 = 0;
-        var mb_ns: i128 = 0;
-        var moe_gu_ns: i128 = 0;
-        var moe_dn_ns: i128 = 0;
-
-        for (0..g.layers) |i| {
-            const layer = &self.layers[i];
-            if (i == g.ple_layer) {
-                var emb: [hidden]f32 = undefined;
-                const p = self.ple_weights;
-                try self.ple.readCached(&self.ple_cache, token, self.tokens.items, &emb);
-                try self.device.uploadBytes(self.ple_emb_dev, std.mem.sliceAsBytes(&emb));
-                try self.device.quantAct(self.ple_emb_dev, hidden);
-                try self.device.projectAct(p.key, self.ple_emb_dev, hidden, self.ple_key_dev, residual);
-                try self.device.projectAct(p.value, self.ple_emb_dev, hidden, self.ple_val_dev, hidden);
-                try self.device.plePostDevice(self.dev.x, self.ple_key_dev, self.ple_val_dev, p.key_norm_dev, p.query_norm_dev, p.conv_norm_dev, p.conv_dev, self.ple_history_dev, pos);
-                try self.device.driver.syncImm();
-            }
-            var t = Io.Clock.awake.now(self.io);
-            try self.mixDevice(layer.attn, self.dev.x, self.dev.input, self.dev.inject);
-            try self.device.driver.syncImm();
-            var n = Io.Clock.awake.now(self.io);
-            hc_att_ns += n.nanoseconds - t.nanoseconds;
-            t = n;
-
-            switch (layer.attention) {
-                .gdn => |w| try self.recurrenceDevice(w, pos),
-                .qsa => |w| try self.attentionDevice(w, pos),
-            }
-            try self.device.driver.syncImm();
-            n = Io.Clock.awake.now(self.io);
-            if (g.isQsa(i)) qsa_ns += n.nanoseconds - t.nanoseconds else gdn_ns += n.nanoseconds - t.nanoseconds;
-            t = n;
-
-            try self.scatterMixDevice(layer.ffn, self.dev.x, self.dev.update, self.dev.input, self.dev.inject);
-            try self.device.driver.syncImm();
-            n = Io.Clock.awake.now(self.io);
-            hc_ffn_ns += n.nanoseconds - t.nanoseconds;
-            t = n;
-
-            const base = self.device.result;
-            if (gpu.Gpu.isMultiCodec(layer.router.codec) and gpu.Gpu.isMultiCodec(layer.shared_gate.codec)) {
-                try self.device.multiProj4(
-                    layer.router, base, g.experts,
-                    layer.shared_gate, base + g.experts * @sizeOf(f32), 1,
-                    null, base, 0,
-                    null, base, 0,
-                    self.dev.input, hidden,
-                );
-            } else {
-                try self.device.projectAct(layer.router, self.dev.input, hidden, base, g.experts);
-                try self.device.projectAct(layer.shared_gate, self.dev.input, hidden, base + g.experts * @sizeOf(f32), 1);
-            }
-            try self.device.driver.syncImm();
-            n = Io.Clock.awake.now(self.io);
-            rtr_ns += n.nanoseconds - t.nanoseconds;
-            t = n;
-
-            if (self.usm_ready and self.host_mailbox != null) {
-                const slot_map_ptr = self.vram_slot_map_dev + i * g.experts * @sizeOf(i16);
-                const info_ptr = self.layer_moe_info_dev + i * @sizeOf(gpu.LayerMoEInfo);
-                self.decode_seq +%= 1;
-                if (self.decode_seq == 0) self.decode_seq = 1;
-                const xq_u32_cnt: u32 = @intCast(((hidden / 32) * @sizeOf(quant.ActQ8_32Cpu)) / 4);
-                try self.device.routerTop8Hybrid(
-                    base, base + g.experts * @sizeOf(f32), slot_map_ptr, info_ptr,
-                    self.dev_hybrid_experts, self.dev_route_pkt, self.host_mailbox.?, xq_u32_cnt, self.decode_seq, true,
-                );
-                try self.device.driver.waitRouteEvent();
-                n = Io.Clock.awake.now(self.io);
-                mb_ns += n.nanoseconds - t.nanoseconds;
-                t = n;
-
-                const xe2_fast = layerIsXe2MoE(layer);
-                try self.device.expertBatchHybridGuQuant(self.dev_hybrid_experts, self.dev_route_pkt, xe2_fast);
-                try self.device.driver.syncImm();
-                n = Io.Clock.awake.now(self.io);
-                moe_gu_ns += n.nanoseconds - t.nanoseconds;
-                t = n;
-
-                try self.device.expertBatchHybridDnMerge(self.dev_hybrid_experts, self.dev_route_pkt, self.dev.x, self.dev.inject, xe2_fast);
-                try self.device.driver.syncImm();
-                n = Io.Clock.awake.now(self.io);
-                moe_dn_ns += n.nanoseconds - t.nanoseconds;
-            }
-        }
-        const th0 = Io.Clock.awake.now(self.io);
-        try self.mixDevice(self.head, self.dev.x, self.dev.input, self.dev.inject);
-        const head_codec: gguf.GgmlType = @fromBackingInt(@intCast(self.output.codec));
-        if (head_codec == .q6_k or head_codec == .q4_xe2 or head_codec == .q8_xe2)
-            try self.device.projectHead(self.output, hidden, g.vocab, self.device.result)
-        else
-            try self.device.projectAct(self.output, self.dev.input, hidden, self.device.result, g.vocab);
-        try self.device.readBytes(std.mem.sliceAsBytes(self.logits), self.device.result);
-        const head_ms = @as(f64, @floatFromInt(th0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds)) / 1e6;
-
-        const m = struct {
-            fn f(ns: i128) f64 {
-                return @as(f64, @floatFromInt(ns)) / 1e6;
-            }
-        }.f;
-        const tot = m(hc_att_ns + gdn_ns + qsa_ns + hc_ffn_ns + rtr_ns + mb_ns + moe_gu_ns + moe_dn_ns) + head_ms;
-        std.debug.print(
-            "[decode-gpu-diag pos={d} | fill+sync={d:.3}ms | synced_sum={d:.2}ms]\n" ++
-                "  hc_att={d:.2}ms gdn={d:.2}ms qsa={d:.2}ms hc_ffn={d:.2}ms rtr={d:.2}ms mb={d:.2}ms moe_gu={d:.2}ms moe_dn={d:.2}ms head={d:.2}ms\n",
-            .{
-                pos, sync_ms, tot,
-                m(hc_att_ns), m(gdn_ns), m(qsa_ns), m(hc_ffn_ns), m(rtr_ns), m(mb_ns), m(moe_gu_ns), m(moe_dn_ns), head_ms,
-            },
-        );
-    }
-
     pub fn greedy(self: *const Engine) !u32 {
         if (!std.math.isFinite(self.logits[0])) return error.NonFiniteLogits;
         var best: u32 = 0;
@@ -2247,9 +2260,9 @@ test "computeVramPlan scales cleanly across 10GB, 12GB, 16GB, 24GB, and 32GB Int
     try std.testing.expect(p12.expert_slots > 2000 and p12.expert_slots < 4000);
 
     const p16 = computeVramPlan(16 * 1024 * 1024 * 1024, 0, fixed_256k, slot_est, all_slots);
-    try std.testing.expectEqual(@as(usize, 12779), p16.cap_mib);
+    try std.testing.expectEqual(@as(usize, 14336), p16.cap_mib);
     try std.testing.expect(!p16.all_experts_resident);
-    try std.testing.expect(p16.expert_slots > 4500 and p16.expert_slots < 5500);
+    try std.testing.expect(p16.expert_slots > 5500);
 
     const p24 = computeVramPlan(24 * 1024 * 1024 * 1024, 0, fixed_256k, slot_est, all_slots);
     try std.testing.expectEqual(@as(usize, 22528), p24.cap_mib);

@@ -16,17 +16,8 @@ const hidden = g.hidden;
 const residual = g.residual;
 const nstate = g.value * g.state_dim;
 const qsa_kv_row_bytes = engine_mod.qsa_kv_row_bytes;
-const stage_batch = engine_mod.stage_batch;
 
 pub fn verifyBlock(self: *Engine, block: []const u32) !void {
-    return verifyBlockEx(self, block, false);
-}
-
-pub fn verifyBlockFullLogits(self: *Engine, block: []const u32) !void {
-    return verifyBlockEx(self, block, true);
-}
-
-fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !void {
     const m = block.len;
     if (m == 0 or m > dflash_mod.block_size) return error.InvalidSettings;
     const pos0 = self.tokens.items.len;
@@ -44,11 +35,11 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
                 lc.map[p.expert] = p.slot;
                 lc.tick +%= 1;
                 lc.stamps[p.slot] = lc.tick;
-                const freed_slot = self.l2_cache.evictAndGetSlot(p.layer, p.expert);
+                self.l2_cache.evictIfPresent(p.layer, p.expert);
                 if (p.evicted != std.math.maxInt(u16)) {
                     if (self.batch.host_stage[1]) |hs1| {
                         const ev_bytes = (hs1 + @as(usize, p.stage_idx) * lc.layout.stride)[0..lc.layout.stride];
-                        self.l2_cache.installEvictedAt(p.layer, p.evicted, ev_bytes, freed_slot);
+                        self.l2_cache.installEvicted(p.layer, p.evicted, ev_bytes);
                     }
                 }
             }
@@ -65,9 +56,6 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
     const host_descs: [*]gpu.Expert = @ptrCast(@alignCast(b.host_desc.?));
     const bucket_tok: [*]i32 = @ptrCast(@alignCast(b.host_bucket_tok.?));
     const bucket_w: [*]f32 = @ptrCast(@alignCast(b.host_bucket_w.?));
-    const host_tasks: [*]gpu.MoeTileTask = @ptrCast(@alignCast(self.verify_tasks_pin.?));
-    const act_host_bytes = m * (hidden / 32) * @sizeOf(quant.ActQ8_32Cpu);
-    const act_xq: [*]const quant.ActQ8_32Cpu = @ptrCast(@alignCast(self.verify_act_pin.?));
 
     const t_emb = self.embedding;
     const raw_emb = self.embedding_data;
@@ -86,19 +74,7 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
     var offsets: [g.experts + 1]u32 = undefined;
     self.n_token_misses = 0;
 
-    const p_on = self.profile_detail;
-    var prof_attn_ns: u64 = 0;
-    var prof_sync_ns: u64 = 0;
-    var prof_gpu_enq_ns: u64 = 0;
-    var prof_cpu_ns: u64 = 0;
-    var prof_head_ns: u64 = 0;
-    var prof_miss_exps: usize = 0;
-    var prof_dma_exps: usize = 0;
-    var prof_res_exps: usize = 0;
-    var t_clk = if (p_on) std.Io.Clock.awake.now(self.io) else undefined;
-
     for (&self.layers, 0..) |*layer, l| {
-        if (p_on) t_clk = std.Io.Clock.awake.now(self.io);
         if (l == g.ple_layer) {
             const p = self.ple_weights;
             try self.readPleBatch(block, 0, m, pos0, host_plef);
@@ -119,20 +95,10 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
 
         switch (layer.attention) {
             .gdn => |w| {
-                if (m <= 8 and gpu.Gpu.isMultiCodec(w.qkv.codec) and gpu.Gpu.isMultiCodec(w.gate.codec) and gpu.Gpu.isMultiCodec(w.alpha.codec) and gpu.Gpu.isMultiCodec(w.beta.codec)) {
-                    try self.device.multiProj4SmallM(
-                        w.qkv, b.qkv, g.conv_width,
-                        w.gate, b.gate, g.value,
-                        w.alpha, b.decay, g.gdn_v_heads,
-                        w.beta, b.beta, g.gdn_v_heads,
-                        b.input, b.act, hidden, m,
-                    );
-                } else {
-                    try self.device.gemmBatched(w.qkv, b.input, b.act, m, hidden, b.qkv, g.conv_width);
-                    try self.device.gemmBatched(w.gate, b.input, b.act, m, hidden, b.gate, g.value);
-                    try self.device.gemmBatched(w.alpha, b.input, b.act, m, hidden, b.decay, g.gdn_v_heads);
-                    try self.device.gemmBatched(w.beta, b.input, b.act, m, hidden, b.beta, g.gdn_v_heads);
-                }
+                try self.device.gemmBatched(w.qkv, b.input, b.act, m, hidden, b.qkv, g.conv_width);
+                try self.device.gemmBatched(w.gate, b.input, b.act, m, hidden, b.gate, g.value);
+                try self.device.gemmBatched(w.alpha, b.input, b.act, m, hidden, b.decay, g.gdn_v_heads);
+                try self.device.gemmBatched(w.beta, b.input, b.act, m, hidden, b.beta, g.gdn_v_heads);
                 const qkv_dst = self.verify_gdn_qkv.? + w.state * dflash_mod.block_size * g.conv_width * f32_bytes;
                 try self.device.driver.copyQueued(qkv_dst, b.qkv, m * g.conv_width * f32_bytes);
                 const hist = self.dev.history + w.state * (g.conv_kernel - 1) * g.conv_width * f32_bytes;
@@ -151,66 +117,30 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             .qsa => |w| {
                 const qg_n = g.q_heads * 2 * g.head_dim;
                 const kv_n = g.kv_heads * g.head_dim;
-                if (m <= 8 and gpu.Gpu.isMultiCodec(w.q.codec) and gpu.Gpu.isMultiCodec(w.k.codec) and gpu.Gpu.isMultiCodec(w.v.codec)) {
-                    try self.device.multiProj4SmallM(
-                        w.q, b.qkv, qg_n,
-                        w.k, b.k_tmp, kv_n,
-                        w.v, b.v_tmp, kv_n,
-                        null, b.v_tmp, 0,
-                        b.input, b.act, hidden, m,
-                    );
-                } else {
-                    try self.device.gemmBatched(w.q, b.input, b.act, m, hidden, b.qkv, qg_n);
-                    try self.device.gemmBatched(w.k, b.input, b.act, m, hidden, b.k_tmp, kv_n);
-                    try self.device.gemmBatched(w.v, b.input, b.act, m, hidden, b.v_tmp, kv_n);
-                }
+                try self.device.gemmBatched(w.q, b.input, b.act, m, hidden, b.qkv, qg_n);
+                try self.device.gemmBatched(w.k, b.input, b.act, m, hidden, b.k_tmp, kv_n);
+                try self.device.gemmBatched(w.v, b.input, b.act, m, hidden, b.v_tmp, kv_n);
                 const kv = self.qsa_kv[w.state];
                 const layer_stage_bytes = dflash_mod.block_size * g.kv_heads * g.head_dim * @sizeOf(f16);
                 const sk = self.verify_qsa_stage_k.? + w.state * layer_stage_bytes;
                 const sv = self.verify_qsa_stage_v.? + w.state * layer_stage_bytes;
                 const old_M = sealkv.sealedEnd(pos0);
                 try self.device.sealkvPrepStageBatched(b.qkv, b.k_tmp, b.v_tmp, w.q_norm_dev, w.k_norm_dev, b.gate, b.gvalue, sk, sv, pos0, m);
-                if (pos0 >= 128) {
-                    // Saturates all Xe-cores with Split-K XMX attention + fused ActQ8 quantization!
-                    try self.device.sealkvVerifySplitK(kv, self.kv_layout, sk, sv, b.gate, b.gvalue, b.y, b.act, pos0, old_M, m);
-                } else {
-                    try self.device.sealkvCausalPrefill(kv, self.kv_layout, sk, sv, b.gate, b.gvalue, b.y, pos0, old_M, m);
-                    try self.device.quantActBatched(b.y, b.act, m, g.q_heads * g.head_dim);
-                }
+                try self.device.sealkvCausalPrefill(kv, self.kv_layout, sk, sv, b.gate, b.gvalue, b.y, pos0, old_M, m);
+                try self.device.quantActBatched(b.y, b.act, m, g.q_heads * g.head_dim);
                 try self.device.gemmBatched(w.output, b.y, b.act, m, g.q_heads * g.head_dim, b.update, hidden);
             },
         }
 
         try self.scatterMixBatchedQ8(layer.ffn, b.x, b.update, b.input, b.act, b.inject, m);
-        if (m <= 8 and gpu.Gpu.isMultiCodec(layer.router.codec) and gpu.Gpu.isMultiCodec(layer.shared_gate.codec)) {
-            try self.device.multiProj4SmallM(
-                layer.router, b.router_logits, g.experts,
-                layer.shared_gate, b.shared_gate, 1,
-                null, b.shared_gate, 0,
-                null, b.shared_gate, 0,
-                b.input, b.act, hidden, m,
-            );
-        } else {
-            try self.device.gemmBatched(layer.router, b.input, b.act, m, hidden, b.router_logits, g.experts);
-            try self.device.gemmBatched(layer.shared_gate, b.input, b.act, m, hidden, b.shared_gate, 1);
-        }
+        try self.device.gemmBatched(layer.router, b.input, b.act, m, hidden, b.router_logits, g.experts);
+        try self.device.gemmBatched(layer.shared_gate, b.input, b.act, m, hidden, b.shared_gate, 1);
         try self.device.routerTop8Batched(b.router_logits, b.shared_gate, b.sel_ids, b.sel_w, m);
 
         const route_count = m * (g.routed + 1);
-        // Copy ALREADY GPU-quantized ActQ8_32 directly (3.2x smaller than f32 b.input + 0 CPU quantization!)
-        try self.device.driver.copyQueued(self.verify_act_pin.?, b.act, act_host_bytes);
+        try self.device.driver.copyQueued(b.host_pf_x.?, b.input, m * hidden * f32_bytes);
         try self.device.driver.copyQueued(self.host_mailbox.?, b.sel_ids, route_count * @sizeOf(i32));
-        if (p_on) {
-            const now = std.Io.Clock.awake.now(self.io);
-            prof_attn_ns += @intCast(t_clk.durationTo(now).nanoseconds);
-            t_clk = now;
-        }
         try self.device.driver.copySync(self.host_mailbox.? + 512, b.sel_w, route_count * f32_bytes);
-        if (p_on) {
-            const now = std.Io.Clock.awake.now(self.io);
-            prof_sync_ns += @intCast(t_clk.durationTo(now).nanoseconds);
-            t_clk = now;
-        }
 
         @memset(&counts, 0);
         for (0..route_count) |ri| counts[@intCast(host_ids[ri])] += 1;
@@ -234,21 +164,12 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
         const lay = layer.cache.layout;
         var res_list: [g.experts]u16 = undefined;
         var n_res: usize = 0;
-        var all_miss_eids: [64]usize = undefined;
-        var n_miss_all: usize = 0;
-        var miss_eids: [64]usize = undefined;
-        var miss_offs: [64]u64 = undefined;
-        var miss_slices: [64][]const u8 = undefined;
+        var cpu_pf_misses: [g.experts]cpu_moe.PrefillMiss = undefined;
         var n_cpu_pf: usize = 0;
-        var dma_eids: [stage_batch]u16 = undefined;
-        var dma_ptrs: [stage_batch][*]const u8 = undefined;
-        var n_dma: usize = 0;
         const gu_codec: gguf.GgmlType = if (lay.codec[0] == lay.codec[1]) lay.codec[0] else .f32;
         const dn_codec: gguf.GgmlType = lay.codec[2];
         const sh_gu_codec: gguf.GgmlType = @fromBackingInt(@intCast(layer.shared.gate.codec));
         const sh_dn_codec: gguf.GgmlType = @fromBackingInt(@intCast(layer.shared.down.codec));
-        const do_batch_moe = (gu_codec == .q4_xe2 and dn_codec == .q4_xe2 and self.device.moe_gu_batch_q8_k != null);
-        const batch_shared = (do_batch_moe and sh_gu_codec == .q4_xe2 and sh_dn_codec == .q4_xe2);
 
         for (0..g.experts) |e| {
             if (counts[e] == 0) continue;
@@ -263,12 +184,17 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
                 res_list[n_res] = @intCast(e);
                 n_res += 1;
                 layer.cache.hits += counts[e];
-                layer.cache.tick +%= 1;
-                layer.cache.stamps[slot] = layer.cache.tick;
             } else {
+                const off = offsets[e];
                 const nt: usize = counts[e];
-                all_miss_eids[n_miss_all] = e;
-                n_miss_all += 1;
+                const sb_bytes = try self.l2_cache.getOrRead(l, e, layer.cache.slotFileOffset(e), lay.stride, &self.direct_file);
+                cpu_pf_misses[n_cpu_pf] = .{
+                    .slot_bytes = sb_bytes,
+                    .layout = lay,
+                    .tok_ids = bucket_tok[off..][0..nt],
+                    .tok_w = bucket_w[off..][0..nt],
+                };
+                n_cpu_pf += 1;
                 layer.cache.misses += counts[e];
 
                 self.miss_freq[l][e] = self.miss_freq[l][e] +| @as(u8, @intCast(@min(nt, 8)));
@@ -280,73 +206,12 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
         }
         host_descs[g.experts] = layer.shared;
 
-        // Hybrid PCIe DMA + CPU co-execution for cold misses:
-        // Offload up to ~30% of pinned L2 cold misses (prioritizing multi-token counts[e] >= 2)
-        // via async imm_copy DMA -> b.moe_stage[l&1] -> GPU XMX moeBatchQ4Xe2 concurrently with CPU AVX2!
-        const dma_slot: usize = l & 1;
-        const target_dma: usize = if (do_batch_moe and n_miss_all >= 3) @min(stage_batch, (n_miss_all + 2) / 4) else 0;
-        var is_dma: [64]bool = @splat(false);
-        if (target_dma > 0) {
-            // Pass 1: multi-token cold experts (highest CPU compute cost per byte -> biggest GPU win)
-            for (0..n_miss_all) |mi| {
-                if (n_dma >= target_dma) break;
-                const e = all_miss_eids[mi];
-                if (counts[e] < 2) continue;
-                if (self.l2_cache.peekPinned(l, e)) |hit| {
-                    if (hit.pinned) {
-                        is_dma[mi] = true;
-                        dma_eids[n_dma] = @intCast(e);
-                        dma_ptrs[n_dma] = hit.ptr;
-                        n_dma += 1;
-                    }
-                }
-            }
-            // Pass 2: single-token pinned cold experts up to target_dma
-            for (0..n_miss_all) |mi| {
-                if (n_dma >= target_dma) break;
-                if (is_dma[mi]) continue;
-                const e = all_miss_eids[mi];
-                if (self.l2_cache.peekPinned(l, e)) |hit| {
-                    if (hit.pinned) {
-                        is_dma[mi] = true;
-                        dma_eids[n_dma] = @intCast(e);
-                        dma_ptrs[n_dma] = hit.ptr;
-                        n_dma += 1;
-                    }
-                }
-            }
-        }
-        for (0..n_miss_all) |mi| {
-            if (is_dma[mi]) continue;
-            const e = all_miss_eids[mi];
-            miss_eids[n_cpu_pf] = e;
-            miss_offs[n_cpu_pf] = layer.cache.slotFileOffset(e);
-            n_cpu_pf += 1;
-        }
-        if (n_dma > 0) {
-            const stg_base = b.moe_stage[dma_slot];
-            for (0..n_dma) |di| {
-                const e: usize = dma_eids[di];
-                const dst = stg_base + di * lay.stride;
-                try self.device.driver.copyAsyncDirect(dst, dma_ptrs[di], lay.stride);
-                host_descs[e] = .{
-                    .gate = .{ .memory = dst + lay.offset[0], .codec = @backingInt(lay.codec[0]), .stride = @intCast(lay.codec[0].rowBytes(pack.expertDims(0)[0])) },
-                    .up = .{ .memory = dst + lay.offset[1], .codec = @backingInt(lay.codec[1]), .stride = @intCast(lay.codec[1].rowBytes(pack.expertDims(1)[0])) },
-                    .down = .{ .memory = dst + lay.offset[2], .codec = @backingInt(lay.codec[2]), .stride = @intCast(lay.codec[2].rowBytes(pack.expertDims(2)[0])) },
-                    .scale = 1.0,
-                };
-            }
-            try self.device.driver.signalCopyDone(dma_slot);
-        }
-
-        // Upload routing + descriptors + zero update, then IMMEDIATELY submit GPU MoE super-kernel
-        // BEFORE CPU starts L2 miss execution so GPU resident MoE, PCIe DMA staged MoE, & CPU cold misses overlap!
         try self.device.driver.copyQueued(b.moe_tok_ids, b.host_bucket_tok.?, route_count * @sizeOf(i32));
         try self.device.driver.copyQueued(b.moe_tok_w, b.host_bucket_w.?, route_count * f32_bytes);
         try self.device.driver.copyQueued(b.moe_desc, b.host_desc.?, (g.experts + 1) * @sizeOf(gpu.Expert));
         try self.device.driver.fillZero(self.device.driver.imm_compute, b.update, m * hidden * f32_bytes);
 
-        if (!batch_shared) {
+        {
             const n_tok = counts[g.experts];
             const off = offsets[g.experts];
             const dptr = b.moe_desc + g.experts * @sizeOf(gpu.Expert);
@@ -356,109 +221,30 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
             try self.device.quantActBatched(b.moe_hidden, b.act2, n_tok, g.feed_forward);
             try self.device.moeGroupedDn(dptr, b.act2, tptr, wptr, n_tok, b.update, sh_dn_codec);
         }
-
-        if (do_batch_moe) {
-            var n_res_tiles: usize = 0;
-            var hq_cur: u32 = 0;
-            if (batch_shared and counts[g.experts] > 0) {
-                host_tasks[n_res_tiles] = .{
-                    .expert_id = g.experts,
-                    .tok_off = offsets[g.experts],
-                    .t_cnt = counts[g.experts],
-                    .hq_off = hq_cur,
-                };
-                hq_cur += counts[g.experts];
-                n_res_tiles += 1;
-            }
-            for (res_list[0..n_res]) |eu16| {
-                const e: usize = eu16;
-                host_tasks[n_res_tiles] = .{
-                    .expert_id = @intCast(e),
-                    .tok_off = offsets[e],
-                    .t_cnt = counts[e],
-                    .hq_off = hq_cur,
-                };
-                hq_cur += counts[e];
-                n_res_tiles += 1;
-            }
-            var n_total_tiles = n_res_tiles;
-            for (dma_eids[0..n_dma]) |eu16| {
-                const e: usize = eu16;
-                host_tasks[n_total_tiles] = .{
-                    .expert_id = @intCast(e),
-                    .tok_off = offsets[e],
-                    .t_cnt = counts[e],
-                    .hq_off = hq_cur,
-                };
-                hq_cur += counts[e];
-                n_total_tiles += 1;
-            }
-            if (n_total_tiles > 0) {
-                try self.device.driver.copyQueued(self.verify_tasks_dev.?, self.verify_tasks_pin.?, n_total_tiles * @sizeOf(gpu.MoeTileTask));
-            }
-            if (n_res_tiles > 0) {
-                // 2 fused super-kernel launches for ALL resident experts + shared expert!
-                try self.device.moeBatchQ4Xe2(b.moe_desc, b.act, b.moe_tok_ids, b.moe_tok_w, self.verify_tasks_dev.?, n_res_tiles, b.act2, b.update);
-            }
-            if (n_dma > 0) {
-                // Wait on GPU for async PCIe DMA into b.moe_stage[dma_slot], then run staged cold experts on GPU while CPU runs the rest!
-                try self.device.driver.waitCopyOnCompute(dma_slot);
-                const dma_tasks_dev = self.verify_tasks_dev.? + n_res_tiles * @sizeOf(gpu.MoeTileTask);
-                try self.device.moeBatchQ4Xe2(b.moe_desc, b.act, b.moe_tok_ids, b.moe_tok_w, dma_tasks_dev, n_dma, b.act2, b.update);
-            }
-        } else {
-            for (res_list[0..n_res]) |eu16| {
-                const e: usize = eu16;
-                const n_tok = counts[e];
-                const off = offsets[e];
-                const dptr = b.moe_desc + e * @sizeOf(gpu.Expert);
-                const tptr = b.moe_tok_ids + off * @sizeOf(i32);
-                const wptr = b.moe_tok_w + off * f32_bytes;
-                try self.device.moeGroupedGu(dptr, b.act, tptr, n_tok, b.moe_hidden, gu_codec);
-                try self.device.quantActBatched(b.moe_hidden, b.act2, n_tok, g.feed_forward);
-                try self.device.moeGroupedDn(dptr, b.act2, tptr, wptr, n_tok, b.update, dn_codec);
-            }
+        for (res_list[0..n_res]) |eu16| {
+            const e: usize = eu16;
+            const n_tok = counts[e];
+            const off = offsets[e];
+            const dptr = b.moe_desc + e * @sizeOf(gpu.Expert);
+            const tptr = b.moe_tok_ids + off * @sizeOf(i32);
+            const wptr = b.moe_tok_w + off * f32_bytes;
+            try self.device.moeGroupedGu(dptr, b.act, tptr, n_tok, b.moe_hidden, gu_codec);
+            try self.device.quantActBatched(b.moe_hidden, b.act2, n_tok, g.feed_forward);
+            try self.device.moeGroupedDn(dptr, b.act2, tptr, wptr, n_tok, b.update, dn_codec);
         }
 
-        if (p_on) {
-            prof_res_exps += n_res;
-            prof_miss_exps += n_cpu_pf;
-            prof_dma_exps += n_dma;
-            const now = std.Io.Clock.awake.now(self.io);
-            prof_gpu_enq_ns += @intCast(t_clk.durationTo(now).nanoseconds);
-            t_clk = now;
-        }
-
-        // Concurrently execute cold misses on AVX2+F16C 4-row CPU worker pool while GPU runs moeBatchQ4Xe2!
         if (n_cpu_pf > 0) {
-            try self.l2_cache.getOrReadBatch(l, miss_eids[0..n_cpu_pf], miss_offs[0..n_cpu_pf], lay.stride, &self.direct_file, miss_slices[0..n_cpu_pf]);
-            var cpu_pf_misses: [64]cpu_moe.PrefillMiss = undefined;
-            for (0..n_cpu_pf) |mi| {
-                const e = miss_eids[mi];
-                const off = offsets[e];
-                const nt: usize = counts[e];
-                cpu_pf_misses[mi] = .{
-                    .slot_bytes = miss_slices[mi],
-                    .layout = lay,
-                    .tok_ids = bucket_tok[off..][0..nt],
-                    .tok_w = bucket_w[off..][0..nt],
-                };
-            }
+            const pf_xf: [*]const f32 = @ptrCast(@alignCast(b.host_pf_x.?));
             const pf_outf: [*]f32 = @ptrCast(@alignCast(b.host_pf_out.?));
-            self.cpu_pool.runVerifyMisses(act_xq[0 .. m * (hidden / 32)], m, cpu_pf_misses[0..n_cpu_pf], pf_outf[0 .. m * hidden]);
+            self.cpu_pool.runPrefillMisses(pf_xf[0 .. m * hidden], m, cpu_pf_misses[0..n_cpu_pf], b.pf_xq, pf_outf[0 .. m * hidden]);
             try self.device.driver.copyQueued(b.cpu_tmp, b.host_pf_out.?, m * hidden * f32_bytes);
             try self.device.vecAddF32(b.update, b.cpu_tmp, m * hidden);
-        }
-        if (p_on) {
-            const now = std.Io.Clock.awake.now(self.io);
-            prof_cpu_ns += @intCast(t_clk.durationTo(now).nanoseconds);
-            t_clk = now;
         }
         try self.device.hcScatterBatched(b.x, b.update, b.inject, m);
     }
 
-    if (self.n_token_misses > 0 and !self.all_experts_resident) {
-        const max_p: usize = if (self.n_token_misses > 48) 8 else 4;
+    if (self.n_token_misses > 0) {
+        const max_p: usize = if (self.n_token_misses > 48) 10 else 6;
         var n_sched: usize = 0;
         const n_tm = self.n_token_misses;
         const start_i = self.promote_cursor % n_tm;
@@ -469,11 +255,10 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
         while (k_i < n_tm and n_sched < max_p) : (k_i += 1) {
             const tm = self.token_misses[(start_i + k_i) % n_tm];
             const l: usize = tm.layer;
-            if (l == g.layers - 1) continue; // Layer 39 GPU MoE may still be executing during head overlap!
             const e: usize = tm.expert;
             const lc = &self.layers[l].cache;
             if (lc.map[e] != std.math.maxInt(u16)) continue;
-            const hit = self.l2_cache.peekPinned(l, e) orelse continue;
+            const src_ram = self.l2_cache.peek(l, e) orelse continue;
             var victim_slot: u16 = 0;
             var min_stamp: u64 = std.math.maxInt(u64);
             for (0..lc.ways) |way| {
@@ -492,16 +277,13 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
                 lc.owner[victim_slot] = std.math.maxInt(u16);
             }
             const stride = lc.layout.stride;
-            const h2d_src: [*]const u8 = if (hit.pinned) hit.ptr else blk_cp: {
-                const dst_stage = hs0 + n_sched * stride;
-                @memcpy(dst_stage[0..stride], hit.ptr[0..stride]);
-                break :blk_cp dst_stage;
-            };
+            const dst_stage = hs0 + n_sched * stride;
+            @memcpy(dst_stage[0..stride], src_ram[0..stride]);
             const dst_vram = lc.memory + @as(usize, victim_slot) * stride;
             if (old_e != std.math.maxInt(u16)) {
                 try self.device.driver.copyAsyncDirect(hs1 + n_sched * stride, dst_vram, stride);
             }
-            try self.device.driver.copyAsyncDirect(dst_vram, h2d_src, stride);
+            try self.device.driver.copyAsyncDirect(dst_vram, dst_stage, stride);
             try self.pending.append(self.alloc, .{
                 .layer = @intCast(l),
                 .expert = @intCast(e),
@@ -514,69 +296,15 @@ fn verifyBlockEx(self: *Engine, block: []const u32, want_full_logits: bool) !voi
         }
     }
 
-    if (p_on) t_clk = std.Io.Clock.awake.now(self.io);
     try self.mixBatchedQ8(self.head, b.x, b.input, b.act, b.inject, m);
     try self.device.gemmBatched(self.output, b.input, b.act, m, hidden, self.verify_logits_dev.?, g.vocab);
-    if (want_full_logits) {
-        try self.device.readBytes(std.mem.sliceAsBytes(self.verify_logits_host.?[0 .. m * g.vocab]), self.verify_logits_dev.?);
-    } else {
-        // GPU top-1024 candidate reduction: 64 KB PCIe copy instead of 4-8 MB + 50x faster CPU rejection sampling!
-        try self.device.dflashTopk16Chunks(self.verify_logits_dev.?, self.verify_topk_ids_dev.?, self.verify_topk_vals_dev.?, g.vocab, m, dflash_mod.topk_chunks);
-        const topk_n = m * dflash_mod.topk_chunks * dflash_mod.selector_top_k;
-        try self.device.driver.copyQueued(self.verify_topk_ids_pin.?, self.verify_topk_ids_dev.?, topk_n * @sizeOf(u32));
-        try self.device.driver.copySync(self.verify_topk_vals_pin.?, self.verify_topk_vals_dev.?, topk_n * f32_bytes);
-    }
-    if (p_on) {
-        prof_head_ns = @intCast(t_clk.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds);
-        const S = struct {
-            var cnt: u64 = 0;
-            var a: u64 = 0;
-            var s: u64 = 0;
-            var g_e: u64 = 0;
-            var c: u64 = 0;
-            var h: u64 = 0;
-            var rm: u64 = 0;
-            var rd: u64 = 0;
-            var rr: u64 = 0;
-        };
-        S.cnt += 1;
-        S.a += prof_attn_ns;
-        S.s += prof_sync_ns;
-        S.g_e += prof_gpu_enq_ns;
-        S.c += prof_cpu_ns;
-        S.h += prof_head_ns;
-        S.rm += prof_miss_exps;
-        S.rd += prof_dma_exps;
-        S.rr += prof_res_exps;
-        if (S.cnt == 16) {
-            const f: f64 = @floatFromInt(S.cnt);
-            std.debug.print("[vblk-prof m={d}] enq_attn={d:.2}ms sync_wait={d:.2}ms gpu_moe_enq={d:.2}ms cpu_moe={d:.2}ms head={d:.2}ms | res={d:.0} dma={d:.0} cpu={d:.0}\n", .{
-                m,
-                @as(f64, @floatFromInt(S.a)) / (f * 1e6),
-                @as(f64, @floatFromInt(S.s)) / (f * 1e6),
-                @as(f64, @floatFromInt(S.g_e)) / (f * 1e6),
-                @as(f64, @floatFromInt(S.c)) / (f * 1e6),
-                @as(f64, @floatFromInt(S.h)) / (f * 1e6),
-                @as(f64, @floatFromInt(S.rr)) / f,
-                @as(f64, @floatFromInt(S.rd)) / f,
-                @as(f64, @floatFromInt(S.rm)) / f,
-            });
-            S.cnt = 0;
-            S.a = 0;
-            S.s = 0;
-            S.g_e = 0;
-            S.c = 0;
-            S.h = 0;
-            S.rm = 0;
-            S.rd = 0;
-            S.rr = 0;
-        }
-    }
+    try self.device.readBytes(std.mem.sliceAsBytes(self.verify_logits_host.?[0 .. m * g.vocab]), self.verify_logits_dev.?);
 }
 
 pub fn commitVerify(self: *Engine, k_acc: usize, m: usize, pos0: usize, block: []const u32) !void {
     const f32_bytes = @sizeOf(f32);
     if (k_acc < m) {
+
         const p = self.ple_weights;
         try self.device.driver.copyQueued(self.ple_history_dev, self.verify_ple_hist.?, (g.conv_kernel - 1) * g.ple_order * residual * f32_bytes);
         try self.device.plePostBatched(self.verify_ple_x0.?, self.verify_ple_key.?, self.verify_ple_val.?, p.key_norm_dev, p.query_norm_dev, p.conv_norm_dev, p.conv_dev, self.ple_history_dev, pos0, k_acc);

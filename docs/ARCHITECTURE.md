@@ -89,6 +89,22 @@
 +-------------------------------------------------------------------+
 ```
 
+## Multi-GPU (Pipeline Parallel)
+
+`--gpus 0,1` builds one `Engine` *stage* per card, linked through `Engine.next_stage`. Each stage owns layers `[layer_lo, layer_hi)` (default even split, `--split` to override) and only loads/allocates what those layers need: experts, QSA KV (`qsa_kv[qsa_lo..qsa_hi]`, still indexed by global QSA state), and the L1/L2 budgets, which are scaled by the owned-layer fraction. Stage 0 additionally holds the embedding and the PLE path (layer 1). The last stage holds the output head. All stages share one `logits` buffer.
+
+- **Decode:** `forward` runs stage 0's layers, reads back `dev.x` (the 4×2048 f32 residual stream, 32 KiB), and uploads it into the next stage. Only the last stage runs the head.
+- **Prefill:** each stage runs its layers for a chunk, copies the `m × residual` activations into a double-buffered host hand-off (`pf_handoff`), and hands the chunk to the next stage on a worker thread. The first card can then start the next chunk while the second is still busy. Every other entry point (`forward`, `reset`, checkpoints, side state) calls `drainPipeline` first.
+- **Locking:** every `gpu.Gpu` has a reentrant spin lock (`acquire`/`release`). It is held for one stage pass, so lanes and pipeline workers that share a card serialize on its command lists and shared scratch buffers.
+- **Lanes:** `createLanes(n)` clones the stage chain n-1 times. Weights, expert caches and scratch are shared, while tokens, GDN state, conv history and QSA KV are per-lane. `serve` picks the first free lane per request, so two requests overlap across the two cards. Lanes require every stage to be fully VRAM-resident (no L2 / CPU-miss path), DFlash off and context ≤ 262144.
+- **Not supported with `--gpus`:** DFlash speculative decoding (tap layers span both cards).
+- **Not owned-aware yet:** long-context sparse QSA (> 262144).
+
+```text
+ token ──► [GPU0: embed, L0..L19] ──32 KiB──► [GPU1: L20..L39, head] ──► logits
+ prefill:  chunk k+1 on GPU0  ‖  chunk k on GPU1
+```
+
 ## Verification
 
 Before submitting changes to kernels, quantization, or prefill/decode paths, run the built-in parity check:

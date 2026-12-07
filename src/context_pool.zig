@@ -28,13 +28,23 @@ pub fn lookupAssistantTurn(self: *const Engine, tool_id: []const u8) ?AsstCacheE
     return null;
 }
 
-pub fn savePrefillCheckpoint(self: *Engine) !void {
+pub fn savePrefillCheckpoint(self: *Engine) anyerror!void {
+    try self.drainPipeline();
+    {
+        self.device.acquire();
+        defer self.device.release();
+        try savePrefillCheckpointLocal(self);
+    }
+    if (self.next_stage) |nx| try savePrefillCheckpoint(nx);
+}
+
+fn savePrefillCheckpointLocal(self: *Engine) !void {
     if (self.tokens.items.len == 0 or self.tokens.items.len > self.qsa_rows) return;
     const gdn_bytes = g.gdn_layers * nstate * @sizeOf(f32);
     const hist_bytes = g.gdn_layers * (g.conv_kernel - 1) * g.conv_width * @sizeOf(f32);
     const ple_bytes = (g.conv_kernel - 1) * g.ple_order * residual * @sizeOf(f32);
     const ring_layer_b = self.kv_layout.ringBytes();
-    const ring_total_b = g.qsa_layers * ring_layer_b;
+    const ring_total_b = @max(self.qsa_hi - self.qsa_lo, 1) * ring_layer_b;
     if (self.ckpt_gdn == null) self.ckpt_gdn = try self.alloc.alloc(u8, gdn_bytes);
     if (self.ckpt_hist == null) self.ckpt_hist = try self.alloc.alloc(u8, hist_bytes);
     if (self.ckpt_ple_dev == null) self.ckpt_ple_dev = try self.alloc.alloc(u8, ple_bytes);
@@ -44,10 +54,11 @@ pub fn savePrefillCheckpoint(self: *Engine) !void {
     try self.device.readBytes(self.ckpt_gdn.?, self.gdn_state);
     try self.device.readBytes(self.ckpt_hist.?, self.dev.history);
     try self.device.readBytes(self.ckpt_ple_dev.?, self.ple_history_dev);
-    for (0..g.qsa_layers) |l| {
+    for (self.qsa_lo..self.qsa_hi) |l| {
         const kv = self.qsa_kv[l];
-        try self.device.readBytes(self.ckpt_ring_k.?[l * ring_layer_b ..][0..ring_layer_b], kv.ring_k);
-        try self.device.readBytes(self.ckpt_ring_v.?[l * ring_layer_b ..][0..ring_layer_b], kv.ring_v);
+        const o = (l - self.qsa_lo) * ring_layer_b;
+        try self.device.readBytes(self.ckpt_ring_k.?[o..][0..ring_layer_b], kv.ring_k);
+        try self.device.readBytes(self.ckpt_ring_v.?[o..][0..ring_layer_b], kv.ring_v);
     }
     @memcpy(self.ckpt_logits.?, self.logits);
     self.ckpt_gdn_h = self.gdn_history;
@@ -59,16 +70,27 @@ pub fn savePrefillCheckpoint(self: *Engine) !void {
     self.ckpt_valid = true;
 }
 
-pub fn restorePrefillCheckpoint(self: *Engine) !void {
+pub fn restorePrefillCheckpoint(self: *Engine) anyerror!void {
+    try self.drainPipeline();
+    {
+        self.device.acquire();
+        defer self.device.release();
+        try restorePrefillCheckpointLocal(self);
+    }
+    if (self.next_stage) |nx| try restorePrefillCheckpoint(nx);
+}
+
+fn restorePrefillCheckpointLocal(self: *Engine) !void {
     if (!self.ckpt_valid) return error.NoCheckpoint;
     try self.device.uploadBytes(self.gdn_state, self.ckpt_gdn.?);
     try self.device.uploadBytes(self.dev.history, self.ckpt_hist.?);
     try self.device.uploadBytes(self.ple_history_dev, self.ckpt_ple_dev.?);
     const ring_layer_b = self.kv_layout.ringBytes();
-    for (0..g.qsa_layers) |l| {
+    for (self.qsa_lo..self.qsa_hi) |l| {
         const kv = self.qsa_kv[l];
-        try self.device.uploadBytes(kv.ring_k, self.ckpt_ring_k.?[l * ring_layer_b ..][0..ring_layer_b]);
-        try self.device.uploadBytes(kv.ring_v, self.ckpt_ring_v.?[l * ring_layer_b ..][0..ring_layer_b]);
+        const o = (l - self.qsa_lo) * ring_layer_b;
+        try self.device.uploadBytes(kv.ring_k, self.ckpt_ring_k.?[o..][0..ring_layer_b]);
+        try self.device.uploadBytes(kv.ring_v, self.ckpt_ring_v.?[o..][0..ring_layer_b]);
     }
 
     try self.device.driver.syncImm();
@@ -114,14 +136,21 @@ pub const SideState = struct {
     k_mean_s: []u8,
     v_mean_s: []u8,
     last_vision_hash: u64,
+    /// The next pipeline stage's part of this state (multi-GPU), heap-allocated.
+    next: ?*SideState = null,
 
     pub fn totalKvBytes(st: SideState) usize {
         return st.sink_k.len + st.sink_v.len + st.ring_k.len + st.ring_v.len +
             st.k_codes.len + st.v_codes.len + st.k_scales.len + st.v_scales.len +
-            st.k_mean_u.len + st.v_mean_u.len + st.k_mean_s.len + st.v_mean_s.len;
+            st.k_mean_u.len + st.v_mean_u.len + st.k_mean_s.len + st.v_mean_s.len +
+            (if (st.next) |n| n.totalKvBytes() else 0);
     }
 
     pub fn deinit(st: SideState, alloc: Allocator) void {
+        if (st.next) |n| {
+            n.deinit(alloc);
+            alloc.destroy(n);
+        }
         alloc.free(st.tokens);
         alloc.free(st.gdn_state);
         alloc.free(st.dev_history);
@@ -143,11 +172,29 @@ pub const SideState = struct {
     }
 };
 
-pub fn saveSideState(self: *Engine, alloc: Allocator, max_rows: usize) !SideState {
+pub fn saveSideState(self: *Engine, alloc: Allocator, max_rows: usize) anyerror!SideState {
+    try self.drainPipeline();
+    var st = blk: {
+        self.device.acquire();
+        defer self.device.release();
+        break :blk try saveSideStateLocal(self, alloc, max_rows);
+    };
+    errdefer st.deinit(alloc);
+    if (self.next_stage) |nx| {
+        const sub = try alloc.create(SideState);
+        errdefer alloc.destroy(sub);
+        sub.* = try saveSideState(nx, alloc, max_rows);
+        st.next = sub;
+    }
+    return st;
+}
+
+fn saveSideStateLocal(self: *Engine, alloc: Allocator, max_rows: usize) !SideState {
     const gdn_bytes = g.gdn_layers * nstate * @sizeOf(f32);
     const hist_bytes = g.gdn_layers * (g.conv_kernel - 1) * g.conv_width * @sizeOf(f32);
     const ple_bytes = (g.conv_kernel - 1) * g.ple_order * residual * @sizeOf(f32);
     const lay = self.kv_layout;
+    const n_q = self.qsa_hi - self.qsa_lo;
     const kv_rows = @min(self.tokens.items.len, @min(max_rows, self.qsa_rows));
     const n_sealed = sealkv.sealedEnd(kv_rows) - sealkv.sink_rows;
     const n_blocks = n_sealed / sealkv.block_rows;
@@ -169,37 +216,38 @@ pub fn saveSideState(self: *Engine, alloc: Allocator, max_rows: usize) !SideStat
     const ple_copy = try alloc.alloc(u8, ple_bytes);
     errdefer alloc.free(ple_copy);
 
-    const sink_k = try alloc.alloc(u8, if (kv_rows > 0) g.qsa_layers * sink_lb else 0);
+    const sink_k = try alloc.alloc(u8, if (kv_rows > 0) n_q * sink_lb else 0);
     errdefer alloc.free(sink_k);
-    const sink_v = try alloc.alloc(u8, if (kv_rows > 0) g.qsa_layers * sink_lb else 0);
+    const sink_v = try alloc.alloc(u8, if (kv_rows > 0) n_q * sink_lb else 0);
     errdefer alloc.free(sink_v);
-    const ring_k = try alloc.alloc(u8, if (kv_rows > sealkv.sink_rows) g.qsa_layers * ring_lb else 0);
+    const ring_k = try alloc.alloc(u8, if (kv_rows > sealkv.sink_rows) n_q * ring_lb else 0);
     errdefer alloc.free(ring_k);
-    const ring_v = try alloc.alloc(u8, if (kv_rows > sealkv.sink_rows) g.qsa_layers * ring_lb else 0);
+    const ring_v = try alloc.alloc(u8, if (kv_rows > sealkv.sink_rows) n_q * ring_lb else 0);
     errdefer alloc.free(ring_v);
-    const k_codes = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * kc_hb);
+    const k_codes = try alloc.alloc(u8, n_q * g.kv_heads * kc_hb);
     errdefer alloc.free(k_codes);
-    const v_codes = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * vc_hb);
+    const v_codes = try alloc.alloc(u8, n_q * g.kv_heads * vc_hb);
     errdefer alloc.free(v_codes);
-    const k_scales = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * sc_hb);
+    const k_scales = try alloc.alloc(u8, n_q * g.kv_heads * sc_hb);
     errdefer alloc.free(k_scales);
-    const v_scales = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * sc_hb);
+    const v_scales = try alloc.alloc(u8, n_q * g.kv_heads * sc_hb);
     errdefer alloc.free(v_scales);
-    const k_mean_u = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * mu_hb);
+    const k_mean_u = try alloc.alloc(u8, n_q * g.kv_heads * mu_hb);
     errdefer alloc.free(k_mean_u);
-    const v_mean_u = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * mu_hb);
+    const v_mean_u = try alloc.alloc(u8, n_q * g.kv_heads * mu_hb);
     errdefer alloc.free(v_mean_u);
-    const k_mean_s = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * ms_hb);
+    const k_mean_s = try alloc.alloc(u8, n_q * g.kv_heads * ms_hb);
     errdefer alloc.free(k_mean_s);
-    const v_mean_s = try alloc.alloc(u8, g.qsa_layers * g.kv_heads * ms_hb);
+    const v_mean_s = try alloc.alloc(u8, n_q * g.kv_heads * ms_hb);
     errdefer alloc.free(v_mean_s);
 
     try self.device.readBytes(gdn_copy, self.gdn_state);
     try self.device.readBytes(hist_copy, self.dev.history);
     try self.device.readBytes(ple_copy, self.ple_history_dev);
     if (kv_rows > 0) {
-        for (0..g.qsa_layers) |l| {
-            const kv = self.qsa_kv[l];
+        for (self.qsa_lo..self.qsa_hi) |gl| {
+            const kv = self.qsa_kv[gl];
+            const l = gl - self.qsa_lo;
             try self.device.readBytes(sink_k[l * sink_lb ..][0..sink_lb], kv.sink_k);
             try self.device.readBytes(sink_v[l * sink_lb ..][0..sink_lb], kv.sink_v);
             if (ring_k.len > 0) {
@@ -247,7 +295,20 @@ pub fn saveSideState(self: *Engine, alloc: Allocator, max_rows: usize) !SideStat
     };
 }
 
-pub fn restoreSideState(self: *Engine, st: SideState) !void {
+pub fn restoreSideState(self: *Engine, st: SideState) anyerror!void {
+    try self.drainPipeline();
+    {
+        self.device.acquire();
+        defer self.device.release();
+        try restoreSideStateLocal(self, st);
+    }
+    if (self.next_stage) |nx| {
+        const sub = st.next orelse return error.InvalidSideState;
+        try restoreSideState(nx, sub.*);
+    }
+}
+
+fn restoreSideStateLocal(self: *Engine, st: SideState) !void {
     try self.device.uploadBytes(self.gdn_state, st.gdn_state);
     try self.device.uploadBytes(self.dev.history, st.dev_history);
     try self.device.uploadBytes(self.ple_history_dev, st.ple_history_dev);
@@ -260,8 +321,9 @@ pub fn restoreSideState(self: *Engine, st: SideState) !void {
         const sc_hb = st.n_sealed * @sizeOf(f16);
         const mu_hb = st.n_blocks * (sealkv.D / 2);
         const ms_hb = st.n_blocks * @sizeOf(f16);
-        for (0..g.qsa_layers) |l| {
-            const kv = self.qsa_kv[l];
+        for (self.qsa_lo..self.qsa_hi) |gl| {
+            const kv = self.qsa_kv[gl];
+            const l = gl - self.qsa_lo;
             try self.device.uploadBytes(kv.sink_k, st.sink_k[l * sink_lb ..][0..sink_lb]);
             try self.device.uploadBytes(kv.sink_v, st.sink_v[l * sink_lb ..][0..sink_lb]);
             if (st.ring_k.len > 0) {

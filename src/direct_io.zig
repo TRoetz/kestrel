@@ -366,41 +366,27 @@ pub const L2ExpertCache = struct {
     }
 
     pub fn evictIfPresent(self: *L2ExpertCache, layer: usize, expert: usize) void {
-        _ = self.evictAndGetSlot(layer, expert);
-    }
-
-    pub fn evictAndGetSlot(self: *L2ExpertCache, layer: usize, expert: usize) ?usize {
-        if (self.capacity == 0) return null;
+        if (self.capacity == 0) return;
         const key = layer * g.experts + expert;
         const slot = self.map[key];
-        if (slot == missing_u16) return null;
+        if (slot == missing_u16) return;
         self.map[key] = missing_u16;
         self.owner_layer[slot] = missing_u16;
         self.owner_expert[slot] = missing_u16;
         self.stamps[slot] = 0;
-        return @intCast(slot);
     }
 
     pub fn installEvicted(self: *L2ExpertCache, layer: usize, expert: usize, data: []const u8) void {
-        self.installEvictedAt(layer, expert, data, null);
-    }
-
-    pub fn installEvictedAt(self: *L2ExpertCache, layer: usize, expert: usize, data: []const u8, hint_slot: ?usize) void {
         if (self.capacity == 0) return;
         const key = layer * g.experts + expert;
         if (self.map[key] != missing_u16) return;
         var found: ?usize = null;
-        if (hint_slot) |hs| {
-            if (hs < self.capacity and self.owner_layer[hs] == missing_u16) found = hs;
-        }
-        if (found == null) {
-            while (self.free_cursor < self.capacity) {
-                const c = self.free_cursor;
-                self.free_cursor += 1;
-                if (self.owner_layer[c] == missing_u16) {
-                    found = c;
-                    break;
-                }
+        while (self.free_cursor < self.capacity) {
+            const c = self.free_cursor;
+            self.free_cursor += 1;
+            if (self.owner_layer[c] == missing_u16) {
+                found = c;
+                break;
             }
         }
         const slot = found orelse self.allocSlot();
@@ -495,10 +481,10 @@ pub const L2ExpertCache = struct {
             for (0..n) |i| out_slices[i] = try self.getOrRead(layer, experts[i], file_offsets[i], stride, df);
             return;
         }
-        var miss_idx: [64]usize = undefined;
-        var miss_offs: [64]u64 = undefined;
-        var miss_dsts: [64][*]u8 = undefined;
-        var miss_slots: [64]usize = undefined;
+        var miss_idx: [g.routed]usize = undefined;
+        var miss_offs: [g.routed]u64 = undefined;
+        var miss_dsts: [g.routed][*]u8 = undefined;
+        var miss_slots: [g.routed]usize = undefined;
         var n_miss: usize = 0;
 
         for (0..n) |i| {
@@ -518,29 +504,10 @@ pub const L2ExpertCache = struct {
                 miss_dsts[n_miss] = dst;
                 miss_slots[n_miss] = slot;
                 n_miss += 1;
-                if (n_miss == miss_idx.len) {
-                    var q_off: usize = 0;
-                    while (q_off < n_miss) {
-                        const take = @min(max_qd, n_miss - q_off);
-                        try df.readBatchAsync(miss_offs[q_off..][0..take], miss_dsts[q_off..][0..take], stride);
-                        q_off += take;
-                    }
-                    for (0..n_miss) |mi| {
-                        const ii = miss_idx[mi];
-                        self.map[layer * g.experts + experts[ii]] = @intCast(miss_slots[mi]);
-                        out_slices[ii] = miss_dsts[mi][0..stride];
-                    }
-                    n_miss = 0;
-                }
             }
         }
         if (n_miss > 0) {
-            var q_off: usize = 0;
-            while (q_off < n_miss) {
-                const take = @min(max_qd, n_miss - q_off);
-                try df.readBatchAsync(miss_offs[q_off..][0..take], miss_dsts[q_off..][0..take], stride);
-                q_off += take;
-            }
+            try df.readBatchAsync(miss_offs[0..n_miss], miss_dsts[0..n_miss], stride);
             for (0..n_miss) |mi| {
                 const i = miss_idx[mi];
                 self.map[layer * g.experts + experts[i]] = @intCast(miss_slots[mi]);

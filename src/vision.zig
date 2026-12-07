@@ -507,23 +507,7 @@ pub const Vision = struct {
         return true;
     }
 
-    fn gpuLinear(gdev: *gpu.Gpu, d_w: [*]u8, f16_stage: []u16, m: MatRef, d_x: [*]const u8, n_tok: usize, d_out: [*]u8) !void {
-        if (m.codec == .bf16 and (m.cols % 16 == 0)) {
-            const elems = m.raw.len / 2;
-            const src = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(m.raw)));
-            for (0..elems) |i| {
-                const fv: f32 = @bitCast(@as(u32, src[i]) << 16);
-                f16_stage[i] = @bitCast(@as(f16, @floatCast(std.math.clamp(fv, -65504.0, 65504.0))));
-            }
-            try gdev.driver.copySync(d_w, f16_stage.ptr, elems * 2);
-            const mat: gpu.Matrix = .{
-                .memory = d_w,
-                .codec = @backingInt(gguf.GgmlType.f16),
-                .stride = @intCast(m.cols * 2),
-            };
-            try gdev.gemmBatched(mat, d_x, d_x, n_tok, m.cols, d_out, m.rows);
-            return;
-        }
+    fn gpuLinear(gdev: *gpu.Gpu, d_w: [*]u8, m: MatRef, d_x: [*]const u8, n_tok: usize, d_out: [*]u8) !void {
         try gdev.driver.copyQueued(d_w, m.raw.ptr, m.raw.len);
         const mat: gpu.Matrix = .{
             .memory = d_w,
@@ -590,9 +574,6 @@ pub const Vision = struct {
         const attn_elems = @max(n_patches * V_DIM, n_merged * g.hidden);
         const vec_bytes: usize = @as(usize, @max(4 * V_DIM, V_FFN)) * @sizeOf(f32);
 
-        const f16_stage = try alloc.alloc(u16, max_w_bytes / 2);
-        defer alloc.free(f16_stage);
-
         const d_hidden = try gdev.driver.allocDevice(n_patches * V_DIM * @sizeOf(f32), 64);
         defer gdev.driver.freeMem(d_hidden);
         const d_norm = try gdev.driver.allocDevice(n_patches * V_DIM * @sizeOf(f32), 64);
@@ -624,11 +605,11 @@ pub const Vision = struct {
         try gdev.driver.copyQueued(d_inv_freq, &inv_freq, inv_freq.len * @sizeOf(f32));
 
         // Patch embedding linear + bias + pos_interp residual
-        try gpuLinear(gdev, d_w, f16_stage, self.patch_w0, d_norm, n_patches, d_attn);
+        try gpuLinear(gdev, d_w, self.patch_w0, d_norm, n_patches, d_attn);
         try gdev.driver.copyQueued(d_bias, self.patch_b.ptr, self.patch_b.len * @sizeOf(f32));
         try gdev.vitBiasResAdd(d_hidden, d_attn, d_bias, n_patches, V_DIM);
         if (self.patch_w1) |w1| {
-            try gpuLinear(gdev, d_w, f16_stage, w1, d_norm, n_patches, d_attn);
+            try gpuLinear(gdev, d_w, w1, d_norm, n_patches, d_attn);
             try gdev.vecAddF32(d_hidden, d_attn, n_patches * V_DIM);
         }
 
@@ -640,14 +621,14 @@ pub const Vision = struct {
             try gdev.vitLayerNorm(d_hidden, d_vec0, d_vec1, d_norm, n_patches, V_DIM);
 
             // QKV + bias + 2D RoPE + FlashAttention
-            try gpuLinear(gdev, d_w, f16_stage, blk.qkv_w, d_norm, n_patches, d_work);
+            try gpuLinear(gdev, d_w, blk.qkv_w, d_norm, n_patches, d_work);
             try gdev.driver.copyQueued(d_bias, blk.qkv_b.ptr, blk.qkv_b.len * @sizeOf(f32));
             try gdev.vitBiasAdd(d_work, d_bias, n_patches, 3 * V_DIM);
             try gdev.vitRope2D(d_work, d_pos_y, d_pos_x, d_inv_freq, n_patches, V_DIM, V_HEADS, V_HDIM);
             try gdev.vitAttnH72(d_work, d_attn, n_patches, V_DIM, V_HEADS, attn_scale);
 
             // Attn Out + bias + residual
-            try gpuLinear(gdev, d_w, f16_stage, blk.out_w, d_attn, n_patches, d_norm);
+            try gpuLinear(gdev, d_w, blk.out_w, d_attn, n_patches, d_norm);
             try gdev.driver.copyQueued(d_bias, blk.out_b.ptr, blk.out_b.len * @sizeOf(f32));
             try gdev.vitBiasResAdd(d_hidden, d_norm, d_bias, n_patches, V_DIM);
 
@@ -656,11 +637,11 @@ pub const Vision = struct {
             try gdev.driver.copyQueued(d_vec1, blk.ln2_b.ptr, blk.ln2_b.len * @sizeOf(f32));
             try gdev.vitLayerNorm(d_hidden, d_vec0, d_vec1, d_norm, n_patches, V_DIM);
 
-            try gpuLinear(gdev, d_w, f16_stage, blk.up_w, d_norm, n_patches, d_work);
+            try gpuLinear(gdev, d_w, blk.up_w, d_norm, n_patches, d_work);
             try gdev.driver.copyQueued(d_bias, blk.up_b.ptr, blk.up_b.len * @sizeOf(f32));
             try gdev.vitBiasGelu(d_work, d_bias, n_patches, V_FFN);
 
-            try gpuLinear(gdev, d_w, f16_stage, blk.dn_w, d_work, n_patches, d_norm);
+            try gpuLinear(gdev, d_w, blk.dn_w, d_work, n_patches, d_norm);
             try gdev.driver.copyQueued(d_bias, blk.dn_b.ptr, blk.dn_b.len * @sizeOf(f32));
             try gdev.vitBiasResAdd(d_hidden, d_norm, d_bias, n_patches, V_DIM);
         }
@@ -670,11 +651,11 @@ pub const Vision = struct {
         try gdev.driver.copyQueued(d_vec1, self.post_ln_b.ptr, self.post_ln_b.len * @sizeOf(f32));
         try gdev.vitLayerNorm(d_hidden, d_vec0, d_vec1, d_norm, n_patches, V_DIM);
 
-        try gpuLinear(gdev, d_w, f16_stage, self.mm0_w, d_norm, n_merged, d_work);
+        try gpuLinear(gdev, d_w, self.mm0_w, d_norm, n_merged, d_work);
         try gdev.driver.copyQueued(d_bias, self.mm0_b.ptr, self.mm0_b.len * @sizeOf(f32));
         try gdev.vitBiasGelu(d_work, d_bias, n_merged, 4 * V_DIM);
 
-        try gpuLinear(gdev, d_w, f16_stage, self.mm2_w, d_work, n_merged, d_attn);
+        try gpuLinear(gdev, d_w, self.mm2_w, d_work, n_merged, d_attn);
         try gdev.driver.copyQueued(d_bias, self.mm2_b.ptr, self.mm2_b.len * @sizeOf(f32));
         try gdev.vitBiasAdd(d_attn, d_bias, n_merged, g.hidden);
 

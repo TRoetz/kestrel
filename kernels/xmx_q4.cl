@@ -1,4 +1,3 @@
-#ifndef KESTREL_GRF256_ONLY
 LINEAR_ROW(linear_q4xe2_m1_sg16, dot_q4xe2_row)
 
 SG16 kernel void linear_q4xe2_m2_sg16(global const uchar* W, global const ActQ8_32* Xq, global float* Y,
@@ -529,62 +528,12 @@ XMX_SG kernel void moe_dn_q4xe2_xmx_sg16(
         #undef ACCUM_D8
     }
 }
-#endif
 
-#ifdef KESTREL_ARCH_ACM
-inline void quant32_from_slm_xmx(__local const float* xp, global ActQ8_32* dst, int lane) {
-    const float v0 = xp[lane];
-    const float v1 = xp[lane + 8];
-    const float v2 = xp[lane + 16];
-    const float v3 = xp[lane + 24];
-    const float amax = sub_group_reduce_max(fmax(fmax(fabs(v0), fabs(v1)), fmax(fabs(v2), fabs(v3))));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const int q0 = clamp((int)rint(v0 * inv), -127, 127);
-    const int q1 = clamp((int)rint(v1 * inv), -127, 127);
-    const int q2 = clamp((int)rint(v2 * inv), -127, 127);
-    const int q3 = clamp((int)rint(v3 * inv), -127, 127);
-    const int qsum = sub_group_reduce_add((q0 + q1) + (q2 + q3));
-
-    const int base = (lane & 1) * 4;
-    const int a0 = intel_sub_group_shuffle(q0, base + 0);
-    const int a1 = intel_sub_group_shuffle(q0, base + 1);
-    const int a2 = intel_sub_group_shuffle(q0, base + 2);
-    const int a3 = intel_sub_group_shuffle(q0, base + 3);
-    const int b0 = intel_sub_group_shuffle(q1, base + 0);
-    const int b1 = intel_sub_group_shuffle(q1, base + 1);
-    const int b2 = intel_sub_group_shuffle(q1, base + 2);
-    const int b3 = intel_sub_group_shuffle(q1, base + 3);
-    const int c0 = intel_sub_group_shuffle(q2, base + 0);
-    const int c1 = intel_sub_group_shuffle(q2, base + 1);
-    const int c2 = intel_sub_group_shuffle(q2, base + 2);
-    const int c3 = intel_sub_group_shuffle(q2, base + 3);
-    const int d0 = intel_sub_group_shuffle(q3, base + 0);
-    const int d1 = intel_sub_group_shuffle(q3, base + 1);
-    const int d2 = intel_sub_group_shuffle(q3, base + 2);
-    const int d3 = intel_sub_group_shuffle(q3, base + 3);
-    if (lane < 2) {
-        dst->q[lane + 0] = pack4_s8(a0, a1, a2, a3);
-        dst->q[lane + 2] = pack4_s8(b0, b1, b2, b3);
-        dst->q[lane + 4] = pack4_s8(c0, c1, c2, c3);
-        dst->q[lane + 6] = pack4_s8(d0, d1, d2, d3);
-    }
-    if (lane == 0) {
-        dst->d = d;
-        dst->s = d * (float)qsum;
-    }
-}
-#else
-inline void quant32_from_slm_xmx(__local const float* xp, global ActQ8_32* dst, int lane) {
-    quant32_from_slm(xp, dst, lane);
-}
-#endif
-
+#ifndef KESTREL_ARCH_ACM
 // Batched + Fused-Q8 MoE Gate+Up XMX kernel: processes ALL experts in a burst (or all resident experts)
 // in ONE launch and quantizes SiLU(gate)*up directly from SLM into Hq (0 moe_hidden VRAM traffic, 0 quant launches!).
 // Task layout (uint4): x=expert_id, y=tok_off, z=t_cnt (1..32), w=hq_off (token index into Hq).
-// Works on both Xe2 (SG16/short8) and Alchemist (SG8/int8).
-XMX_SG kernel void moe_gu_q4xe2_batch_q8_sg16(
+SG16 kernel void moe_gu_q4xe2_batch_q8_sg16(
     global const Expert* experts,
     global const ActQ8_32* Xq,
     global const int* tok_ids,
@@ -595,9 +544,8 @@ XMX_SG kernel void moe_gu_q4xe2_batch_q8_sg16(
     __local float h_slm[32][128];
     __local int tids_slm[32];
     const int lid = (int)get_local_id(0);
-    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
-    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
-    const int c = (sg << XMX_SG_SHIFT) | lane; // 0..127
+    const int sg = lid >> 4, lane = lid & 15;
+    const int c = (sg << 4) | lane; // 0..127
     const int r = ((int)get_group_id(0) << 7) + c;
     const uint4 tk = tasks[get_group_id(1)];
     const int t_cnt = (int)tk.z;
@@ -622,15 +570,15 @@ XMX_SG kernel void moe_gu_q4xe2_batch_q8_sg16(
     float8 ag3 = (float8)(0.0f), au3 = (float8)(0.0f);
 
     #define LD_BQ4_A(BASE, BI, CNT, AV, XDV, XSV) \
-        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
-        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+0][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+0][BI].d); XDV.s0 = _ds.x; XSV.s0 = 8.0f * _ds.y; } \
-        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+1][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+1][BI].d); XDV.s1 = _ds.x; XSV.s1 = 8.0f * _ds.y; } \
-        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+2][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+2][BI].d); XDV.s2 = _ds.x; XSV.s2 = 8.0f * _ds.y; } \
-        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+3][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+3][BI].d); XDV.s3 = _ds.x; XSV.s3 = 8.0f * _ds.y; } \
-        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+4][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+4][BI].d); XDV.s4 = _ds.x; XSV.s4 = 8.0f * _ds.y; } \
-        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+5][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+5][BI].d); XDV.s5 = _ds.x; XSV.s5 = 8.0f * _ds.y; } \
-        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+6][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+6][BI].d); XDV.s6 = _ds.x; XSV.s6 = 8.0f * _ds.y; } \
-        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(x_slm[(BASE)+7][BI].q))[lane]; const float2 _ds = vload2(0, &x_slm[(BASE)+7][BI].d); XDV.s7 = _ds.x; XSV.s7 = 8.0f * _ds.y; }
+        short8 AV = (short8)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const short*)(x_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = x_slm[(BASE)+0][BI].d; XSV.s0 = 8.0f * x_slm[(BASE)+0][BI].s; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const short*)(x_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = x_slm[(BASE)+1][BI].d; XSV.s1 = 8.0f * x_slm[(BASE)+1][BI].s; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const short*)(x_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = x_slm[(BASE)+2][BI].d; XSV.s2 = 8.0f * x_slm[(BASE)+2][BI].s; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const short*)(x_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = x_slm[(BASE)+3][BI].d; XSV.s3 = 8.0f * x_slm[(BASE)+3][BI].s; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const short*)(x_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = x_slm[(BASE)+4][BI].d; XSV.s4 = 8.0f * x_slm[(BASE)+4][BI].s; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const short*)(x_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = x_slm[(BASE)+5][BI].d; XSV.s5 = 8.0f * x_slm[(BASE)+5][BI].s; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const short*)(x_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = x_slm[(BASE)+6][BI].d; XSV.s6 = 8.0f * x_slm[(BASE)+6][BI].s; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const short*)(x_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = x_slm[(BASE)+7][BI].d; XSV.s7 = 8.0f * x_slm[(BASE)+7][BI].s; }
 
     for (int b0 = 0; b0 < 64; b0 += 4) {
         if (lid < (t_cnt << 2)) {
@@ -696,17 +644,16 @@ XMX_SG kernel void moe_gu_q4xe2_batch_q8_sg16(
 
     const int blk_base = (int)get_group_id(0) * 4;
     const int total_blks = t_cnt * 4;
-    for (int idx = sg; idx < total_blks; idx += nsg) {
+    for (int idx = sg; idx < total_blks; idx += 8) {
         const int ti = idx >> 2;
         const int bi = idx & 3;
-        quant32_from_slm_xmx(&h_slm[ti][bi * 32], Hq + (ulong)(tk.w + (uint)ti) * 16 + (ulong)(blk_base + bi), lane);
+        quant32_from_slm(&h_slm[ti][bi * 32], Hq + (ulong)(tk.w + (uint)ti) * 16 + (ulong)(blk_base + bi), lane);
     }
 }
 
-#ifndef KESTREL_GRF256_ONLY
 // Batched MoE Down XMX kernel: processes ALL experts in a burst (or all resident experts) in ONE launch
-// using native Xe2 / Alchemist hardware FP32 atomic_fetch_add!
-XMX_SG kernel void moe_dn_q4xe2_batch_sg16(
+// using native Xe2 hardware FP32 atomic_fetch_add!
+SG16 kernel void moe_dn_q4xe2_batch_sg16(
     global const Expert* experts,
     global const ActQ8_32* Hq,
     global const int* tok_ids,
@@ -718,8 +665,8 @@ XMX_SG kernel void moe_dn_q4xe2_batch_sg16(
     __local int tids_slm[32];
     __local float tw_slm[32];
     const int lid = (int)get_local_id(0);
-    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
-    const int r = ((int)get_group_id(0) << 7) + (sg << XMX_SG_SHIFT) + lane;
+    const int sg = lid >> 4, lane = lid & 15;
+    const int r = ((int)get_group_id(0) << 7) + (sg << 4) + lane;
     const uint4 tk = tasks[get_group_id(1)];
     const int t_cnt = (int)tk.z;
     const int t_cnt0 = min(8, t_cnt);
@@ -738,15 +685,15 @@ XMX_SG kernel void moe_dn_q4xe2_batch_sg16(
     float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
 
     #define LD_BH4_A(BASE, BI, CNT, AV, XDV, XSV) \
-        XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
-        if (0 < (CNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+0][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+0][BI].d); XDV.s0 = _ds.x; XSV.s0 = 8.0f * _ds.y; } \
-        if (1 < (CNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+1][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+1][BI].d); XDV.s1 = _ds.x; XSV.s1 = 8.0f * _ds.y; } \
-        if (2 < (CNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+2][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+2][BI].d); XDV.s2 = _ds.x; XSV.s2 = 8.0f * _ds.y; } \
-        if (3 < (CNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+3][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+3][BI].d); XDV.s3 = _ds.x; XSV.s3 = 8.0f * _ds.y; } \
-        if (4 < (CNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+4][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+4][BI].d); XDV.s4 = _ds.x; XSV.s4 = 8.0f * _ds.y; } \
-        if (5 < (CNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+5][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+5][BI].d); XDV.s5 = _ds.x; XSV.s5 = 8.0f * _ds.y; } \
-        if (6 < (CNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+6][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+6][BI].d); XDV.s6 = _ds.x; XSV.s6 = 8.0f * _ds.y; } \
-        if (7 < (CNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(h_slm[(BASE)+7][BI].q))[lane]; const float2 _ds = vload2(0, &h_slm[(BASE)+7][BI].d); XDV.s7 = _ds.x; XSV.s7 = 8.0f * _ds.y; }
+        short8 AV = (short8)(0); float8 XDV = (float8)(0.0f), XSV = (float8)(0.0f); \
+        if (0 < (CNT)) { AV.s0 = ((__local const short*)(h_slm[(BASE)+0][BI].q))[lane]; XDV.s0 = h_slm[(BASE)+0][BI].d; XSV.s0 = 8.0f * h_slm[(BASE)+0][BI].s; } \
+        if (1 < (CNT)) { AV.s1 = ((__local const short*)(h_slm[(BASE)+1][BI].q))[lane]; XDV.s1 = h_slm[(BASE)+1][BI].d; XSV.s1 = 8.0f * h_slm[(BASE)+1][BI].s; } \
+        if (2 < (CNT)) { AV.s2 = ((__local const short*)(h_slm[(BASE)+2][BI].q))[lane]; XDV.s2 = h_slm[(BASE)+2][BI].d; XSV.s2 = 8.0f * h_slm[(BASE)+2][BI].s; } \
+        if (3 < (CNT)) { AV.s3 = ((__local const short*)(h_slm[(BASE)+3][BI].q))[lane]; XDV.s3 = h_slm[(BASE)+3][BI].d; XSV.s3 = 8.0f * h_slm[(BASE)+3][BI].s; } \
+        if (4 < (CNT)) { AV.s4 = ((__local const short*)(h_slm[(BASE)+4][BI].q))[lane]; XDV.s4 = h_slm[(BASE)+4][BI].d; XSV.s4 = 8.0f * h_slm[(BASE)+4][BI].s; } \
+        if (5 < (CNT)) { AV.s5 = ((__local const short*)(h_slm[(BASE)+5][BI].q))[lane]; XDV.s5 = h_slm[(BASE)+5][BI].d; XSV.s5 = 8.0f * h_slm[(BASE)+5][BI].s; } \
+        if (6 < (CNT)) { AV.s6 = ((__local const short*)(h_slm[(BASE)+6][BI].q))[lane]; XDV.s6 = h_slm[(BASE)+6][BI].d; XSV.s6 = 8.0f * h_slm[(BASE)+6][BI].s; } \
+        if (7 < (CNT)) { AV.s7 = ((__local const short*)(h_slm[(BASE)+7][BI].q))[lane]; XDV.s7 = h_slm[(BASE)+7][BI].d; XSV.s7 = 8.0f * h_slm[(BASE)+7][BI].s; }
 
     for (int b0 = 0; b0 < 16; b0 += 4) {
         if (lid < (t_cnt << 2)) {

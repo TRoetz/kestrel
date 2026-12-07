@@ -268,8 +268,6 @@ pub const ZeDriver = struct {
     compute_queue: ZeCommandQueueHandle,
     copy_queue: ZeCommandQueueHandle,
     imm_compute: ZeCommandListHandle,
-    active_cl: ZeCommandListHandle,
-    decode_cls: [41]ZeCommandListHandle,
     imm_copy: ZeCommandListHandle,
 
     event_pool: ZeEventPoolHandle,
@@ -277,7 +275,6 @@ pub const ZeDriver = struct {
     coda_copy_done: [18]ZeEventHandle,
     coda_compute_done: [18]ZeEventHandle,
     sync_event: ZeEventHandle,
-    route_event: ZeEventHandle,
     gs_cache: [128]struct { k: usize = 0, lx: u32 = 0, ly: u32 = 0, lz: u32 = 0 } = @splat(.{}),
 
     mod_light: ?ZeModuleHandle = null,
@@ -384,14 +381,12 @@ pub const ZeDriver = struct {
 
         var compute_ord: u32 = 0;
         var copy_ord: u32 = 0;
-        var found_compute = false;
         var found_dedicated_copy = false;
         for (grps[0..n_grp], 0..) |g, idx| {
-            if (!found_compute and (g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) != 0) {
+            if ((g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) != 0) {
                 compute_ord = @intCast(idx);
-                found_compute = true;
             }
-            if (!found_dedicated_copy and (g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) != 0 and
+            if ((g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) != 0 and
                 (g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) == 0)
             {
                 copy_ord = @intCast(idx);
@@ -420,7 +415,7 @@ pub const ZeDriver = struct {
         try checkZe(f.zeCommandListCreateImmediate(ctx, dev, &imm_cp_desc, &imm_cp));
 
         var ep: ZeEventPoolHandle = undefined;
-        const ep_desc: ZeEventPoolDesc = .{ .count = 42 };
+        const ep_desc: ZeEventPoolDesc = .{ .count = 41 };
         try checkZe(f.zeEventPoolCreate(ctx, &ep_desc, 1, (&dev)[0..1], &ep));
         var cevs: [4]ZeEventHandle = undefined;
         for (0..4) |i| {
@@ -439,14 +434,6 @@ pub const ZeDriver = struct {
             const released: ZeEventDesc = .{ .index = @intCast(6 + 2 * i) };
             try checkZe(f.zeEventCreate(ep, &released, &coda_compute_done[i]));
         }
-        var rev: ZeEventHandle = undefined;
-        const red: ZeEventDesc = .{ .index = 41 };
-        try checkZe(f.zeEventCreate(ep, &red, &rev));
-        var decode_cls: [41]ZeCommandListHandle = undefined;
-        const dcl_desc: ZeCommandListDesc = .{ .ordinal = compute_ord, .flags = ZE_COMMAND_LIST_FLAG_IN_ORDER };
-        for (0..41) |i| {
-            try checkZe(f.zeCommandListCreate(ctx, dev, &dcl_desc, &decode_cls[i]));
-        }
         return .{
             .dll = dll,
             .f = f,
@@ -460,15 +447,12 @@ pub const ZeDriver = struct {
             .compute_queue = cq,
             .copy_queue = copyq,
             .imm_compute = imm_c,
-            .active_cl = imm_c,
-            .decode_cls = decode_cls,
             .imm_copy = imm_cp,
             .event_pool = ep,
             .copy_events = cevs,
             .coda_copy_done = coda_copy_done,
             .coda_compute_done = coda_compute_done,
             .sync_event = sev,
-            .route_event = rev,
         };
     }
 
@@ -476,13 +460,11 @@ pub const ZeDriver = struct {
         if (self.mod_xmx) |m| _ = self.f.zeModuleDestroy(m);
         if (self.mod_dp4a) |m| _ = self.f.zeModuleDestroy(m);
         if (self.mod_light) |m| _ = self.f.zeModuleDestroy(m);
-        _ = self.f.zeEventDestroy(self.route_event);
         _ = self.f.zeEventDestroy(self.sync_event);
         for (self.copy_events) |ev| _ = self.f.zeEventDestroy(ev);
         for (self.coda_copy_done) |ev| _ = self.f.zeEventDestroy(ev);
         for (self.coda_compute_done) |ev| _ = self.f.zeEventDestroy(ev);
         _ = self.f.zeEventPoolDestroy(self.event_pool);
-        for (self.decode_cls) |cl| _ = self.f.zeCommandListDestroy(cl);
         _ = self.f.zeCommandListDestroy(self.imm_copy);
         _ = self.f.zeCommandListDestroy(self.imm_compute);
         _ = self.f.zeCommandQueueDestroy(self.copy_queue);
@@ -628,20 +610,7 @@ pub const ZeDriver = struct {
     }
 
     pub fn copyQueued(self: *ZeDriver, dst: *anyopaque, src: *const anyopaque, bytes: usize) !void {
-        try checkZeTag(self.f.zeCommandListAppendMemoryCopy(self.active_cl, dst, src, bytes, null, 0, null), "copyQueued");
-    }
-
-    pub fn beginDecodeBatch(self: *ZeDriver, slot: usize) !void {
-        const cl = self.decode_cls[slot];
-        try checkZeTag(self.f.zeCommandListReset(cl), "decodeBatchReset");
-        self.active_cl = cl;
-    }
-
-    pub fn submitDecodeBatch(self: *ZeDriver, slot: usize) !void {
-        const cl = self.decode_cls[slot];
-        self.active_cl = self.imm_compute;
-        try checkZeTag(self.f.zeCommandListClose(cl), "decodeBatchClose");
-        try checkZeTag(self.f.zeCommandQueueExecuteCommandLists(self.compute_queue, 1, (&cl)[0..1], null), "decodeBatchExec");
+        try checkZeTag(self.f.zeCommandListAppendMemoryCopy(self.imm_compute, dst, src, bytes, null, 0, null), "copyQueued");
     }
 
     pub fn copySync(self: *ZeDriver, dst: *anyopaque, src: *const anyopaque, bytes: usize) !void {
@@ -770,33 +739,6 @@ pub const ZeDriver = struct {
         }
         const gc: ZeGroupCount = .{ .x = gx, .y = gy, .z = gz };
         try checkZeTag(self.f.zeCommandListAppendLaunchKernel(cl, k, &gc, null, 0, null), "launchKernel");
-    }
-
-    pub fn launchSignal(
-        self: *ZeDriver,
-        cl: ZeCommandListHandle,
-        k: ZeKernelHandle,
-        gx: u32,
-        gy: u32,
-        gz: u32,
-        lx: u32,
-        ly: u32,
-        lz: u32,
-        ev: ZeEventHandle,
-    ) !void {
-        const k_addr = @intFromPtr(k);
-        const slot = &self.gs_cache[(k_addr >> 4) & 127];
-        if (slot.k != k_addr or slot.lx != lx or slot.ly != ly or slot.lz != lz) {
-            try checkZe(self.f.zeKernelSetGroupSize(k, lx, ly, lz));
-            slot.* = .{ .k = k_addr, .lx = lx, .ly = ly, .lz = lz };
-        }
-        try checkZe(self.f.zeEventHostReset(ev));
-        const gc: ZeGroupCount = .{ .x = gx, .y = gy, .z = gz };
-        try checkZeTag(self.f.zeCommandListAppendLaunchKernel(cl, k, &gc, ev, 0, null), "launchKernelSignal");
-    }
-
-    pub fn waitRouteEvent(self: *ZeDriver) !void {
-        try checkZeTag(self.f.zeEventHostSynchronize(self.route_event, std.math.maxInt(u64)), "waitRouteEvent");
     }
 
     pub fn appendBarrier(self: *ZeDriver, cl: ZeCommandListHandle) !void {

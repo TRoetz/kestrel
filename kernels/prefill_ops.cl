@@ -1267,15 +1267,14 @@ SG16 kernel void gemm_f32_skinny_sg16(global const uchar* W, global const float*
     }
 }
 
-// Hardware XMX FP16-compute GEMM for F32 weight matrices (e.g. MoE router 256x2048): 32 tokens x 128 rows/WG!
-// Uses SG16/short8 on Xe2 and SG8/int8 on Alchemist (ACM).
-XMX_SG kernel void gemm_f32_xmx_sg16(global const uchar* W, global const float* X, global float* Y,
-                                     int M, int N, int K, ulong row_bytes) {
+#ifndef KESTREL_ARCH_ACM
+// Hardware Xe2 XMX FP16-compute GEMM for F32 weight matrices (e.g. MoE router 256x2048): 32 tokens x 128 rows/WG!
+SG16 kernel void gemm_f32_xmx_sg16(global const uchar* W, global const float* X, global float* Y,
+                                   int M, int N, int K, ulong row_bytes) {
     __local half x_slm[32][32];
     const int lid = (int)get_local_id(0);
-    const int nsg = (int)get_local_size(0) >> XMX_SG_SHIFT;
-    const int sg = lid >> XMX_SG_SHIFT, lane = lid & XMX_SG_MASK;
-    const int r0 = ((int)get_group_id(0) * nsg + sg) * XMX_SG_WIDTH;
+    const int sg = lid >> 4, lane = lid & 15;
+    const int r0 = ((int)get_group_id(0) * 8 + sg) * 16;
     const int r = r0 + lane;
     const int m0 = (int)get_group_id(1) * 32;
     const bool valid_r = (r < N);
@@ -1289,70 +1288,37 @@ XMX_SG kernel void gemm_f32_xmx_sg16(global const uchar* W, global const float* 
     float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
 
     #define LD_F32X_A(BASE, KOFF, CNT, AV) \
-        XMX_A_TYPE AV = (XMX_A_TYPE)(0); \
-        if (0 < (CNT)) AV.s0 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+0][(KOFF)]))[lane]; \
-        if (1 < (CNT)) AV.s1 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+1][(KOFF)]))[lane]; \
-        if (2 < (CNT)) AV.s2 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+2][(KOFF)]))[lane]; \
-        if (3 < (CNT)) AV.s3 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+3][(KOFF)]))[lane]; \
-        if (4 < (CNT)) AV.s4 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+4][(KOFF)]))[lane]; \
-        if (5 < (CNT)) AV.s5 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+5][(KOFF)]))[lane]; \
-        if (6 < (CNT)) AV.s6 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+6][(KOFF)]))[lane]; \
-        if (7 < (CNT)) AV.s7 = ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+7][(KOFF)]))[lane];
+        short8 AV = (short8)(0); \
+        if (0 < (CNT)) AV.s0 = as_short(x_slm[(BASE)+0][(KOFF) + lane]); \
+        if (1 < (CNT)) AV.s1 = as_short(x_slm[(BASE)+1][(KOFF) + lane]); \
+        if (2 < (CNT)) AV.s2 = as_short(x_slm[(BASE)+2][(KOFF) + lane]); \
+        if (3 < (CNT)) AV.s3 = as_short(x_slm[(BASE)+3][(KOFF) + lane]); \
+        if (4 < (CNT)) AV.s4 = as_short(x_slm[(BASE)+4][(KOFF) + lane]); \
+        if (5 < (CNT)) AV.s5 = as_short(x_slm[(BASE)+5][(KOFF) + lane]); \
+        if (6 < (CNT)) AV.s6 = as_short(x_slm[(BASE)+6][(KOFF) + lane]); \
+        if (7 < (CNT)) AV.s7 = as_short(x_slm[(BASE)+7][(KOFF) + lane]);
 
     for (int c0 = 0; c0 < K; c0 += 32) {
         const int c_cnt = min(32, K - c0);
-        if (c_cnt == 32) {
-            const int total_v4 = m_cnt << 3;
-            for (int v = lid; v < total_v4; v += 128) {
-                const int ti = v >> 3;
-                const int ci = (v & 7) << 2;
-                vstore4(convert_half4(vload4(0, X + (ulong)(m0 + ti) * (ulong)K + (ulong)(c0 + ci))), 0, &x_slm[ti][ci]);
-            }
-        } else {
-            const int total = m_cnt * c_cnt;
-            for (int idx = lid; idx < total; idx += 128) {
-                const int ti = idx / c_cnt;
-                const int ci = idx - ti * c_cnt;
-                x_slm[ti][ci] = (half)X[(ulong)(m0 + ti) * (ulong)K + (ulong)(c0 + ci)];
-            }
+        const int total = m_cnt * c_cnt;
+        for (int idx = lid; idx < total; idx += 128) {
+            const int ti = idx / c_cnt;
+            const int ci = idx - ti * c_cnt;
+            x_slm[ti][ci] = (half)X[(ulong)(m0 + ti) * (ulong)K + (ulong)(c0 + ci)];
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (r0 < N && m0 < M) {
             const int k_blks = c_cnt >> 4;
-            if (m_cnt == 32) {
-                for (int kb = 0; kb < k_blks; ++kb) {
-                    const int k_off = kb << 4;
-                    const half8 h0 = convert_half8(vload8(0, w_row + c0 + k_off));
-                    const half8 h1 = convert_half8(vload8(0, w_row + c0 + k_off + 8));
-                    const int8 b_mat = (int8)(as_int4(h0), as_int4(h1));
-                    #define LD_F32X_FULL(BASE, AV) \
-                        const XMX_A_TYPE AV = (XMX_A_TYPE)( \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+0][k_off]))[lane], \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+1][k_off]))[lane], \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+2][k_off]))[lane], \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+3][k_off]))[lane], \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+4][k_off]))[lane], \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+5][k_off]))[lane], \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+6][k_off]))[lane], \
-                            ((__local const XMX_A_ELEM*)(&x_slm[(BASE)+7][k_off]))[lane]);
-                    LD_F32X_FULL(0,  a0) acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b_mat, acc0);
-                    LD_F32X_FULL(8,  a1) acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b_mat, acc1);
-                    LD_F32X_FULL(16, a2) acc2 = intel_sub_group_f16_f16_matrix_mad_k16(a2, b_mat, acc2);
-                    LD_F32X_FULL(24, a3) acc3 = intel_sub_group_f16_f16_matrix_mad_k16(a3, b_mat, acc3);
-                    #undef LD_F32X_FULL
-                }
-            } else {
-                for (int kb = 0; kb < k_blks; ++kb) {
-                    const int k_off = kb << 4;
-                    const half8 h0 = convert_half8(vload8(0, w_row + c0 + k_off));
-                    const half8 h1 = convert_half8(vload8(0, w_row + c0 + k_off + 8));
-                    const int8 b_mat = (int8)(as_int4(h0), as_int4(h1));
-                    LD_F32X_A(0, k_off, m_cnt0, a0)
-                    acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b_mat, acc0);
-                    if (m_cnt1 > 0) { LD_F32X_A(8,  k_off, m_cnt1, a1) acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b_mat, acc1); }
-                    if (m_cnt2 > 0) { LD_F32X_A(16, k_off, m_cnt2, a2) acc2 = intel_sub_group_f16_f16_matrix_mad_k16(a2, b_mat, acc2); }
-                    if (m_cnt3 > 0) { LD_F32X_A(24, k_off, m_cnt3, a3) acc3 = intel_sub_group_f16_f16_matrix_mad_k16(a3, b_mat, acc3); }
-                }
+            for (int kb = 0; kb < k_blks; ++kb) {
+                const int k_off = kb << 4;
+                const half8 h0 = convert_half8(vload8(0, w_row + c0 + k_off));
+                const half8 h1 = convert_half8(vload8(0, w_row + c0 + k_off + 8));
+                const int8 b_mat = (int8)(as_int4(h0), as_int4(h1));
+                LD_F32X_A(0, k_off, m_cnt0, a0)
+                acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, b_mat, acc0);
+                if (m_cnt1 > 0) { LD_F32X_A(8,  k_off, m_cnt1, a1) acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a1, b_mat, acc1); }
+                if (m_cnt2 > 0) { LD_F32X_A(16, k_off, m_cnt2, a2) acc2 = intel_sub_group_f16_f16_matrix_mad_k16(a2, b_mat, acc2); }
+                if (m_cnt3 > 0) { LD_F32X_A(24, k_off, m_cnt3, a3) acc3 = intel_sub_group_f16_f16_matrix_mad_k16(a3, b_mat, acc3); }
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -1375,3 +1341,4 @@ XMX_SG kernel void gemm_f32_xmx_sg16(global const uchar* W, global const float* 
         #undef ST_F32X
     }
 }
+#endif

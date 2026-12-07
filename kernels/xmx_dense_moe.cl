@@ -858,42 +858,6 @@ SG16 kernel void linear_q8xe2_splitk4_sg16(global const uchar* W, global const A
     if (lane == 0) partial[(ulong)sp * N + r] = acc;
 }
 
-// High-occupancy small-M (M <= 8) Q8_0_XE2 GEMM: 1 subgroup (16 lanes) per output row,
-// 8 rows per workgroup (16x more workgroups than M_tile=64 XMX!), zero SLM barriers.
-SG16 kernel void gemm_q8xe2_smallm_sg16(global const uchar* W, global const ActQ8_32* Xq, global float* Y,
-                                        int M, int N, int K, ulong row_bytes) {
-    const int nsg = (int)get_local_size(0) >> 4;
-    const int sg = (int)get_local_id(0) >> 4, lane = (int)get_local_id(0) & 15;
-    const int r = (int)get_group_id(0) * nsg + sg;
-    if (r >= N) return;
-    const int nb = K >> 5;
-    global const uchar* row = W + (ulong)r * row_bytes;
-    global const int4* qs = (global const int4*)row;
-    global const half* sc = (global const half*)(row + (ulong)K);
-    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int b = lane; b < nb; b += 16) {
-        const int4 q0 = qs[2 * b];
-        const int4 q1 = qs[2 * b + 1];
-        const float dw = (float)sc[b];
-        for (int t = 0; t < M; ++t) {
-            global const ActQ8_32* xp = Xq + (ulong)t * nb + b;
-            int id = __builtin_IB_dp4a_ss(0, q0.s0, xp->q[0]);
-            id = __builtin_IB_dp4a_ss(id, q0.s1, xp->q[1]);
-            id = __builtin_IB_dp4a_ss(id, q0.s2, xp->q[2]);
-            id = __builtin_IB_dp4a_ss(id, q0.s3, xp->q[3]);
-            id = __builtin_IB_dp4a_ss(id, q1.s0, xp->q[4]);
-            id = __builtin_IB_dp4a_ss(id, q1.s1, xp->q[5]);
-            id = __builtin_IB_dp4a_ss(id, q1.s2, xp->q[6]);
-            id = __builtin_IB_dp4a_ss(id, q1.s3, xp->q[7]);
-            acc[t] += (float)id * (dw * xp->d);
-        }
-    }
-    for (int t = 0; t < M; ++t) {
-        const float s = sub_group_reduce_add(acc[t]);
-        if (lane == 0) Y[(ulong)t * N + r] = s;
-    }
-}
-
 #define XMX_LOAD_A_BASE(SLM, BASE, BI, MCNT, AV, XDV)     XMX_A_TYPE AV = (XMX_A_TYPE)(0); float8 XDV = (float8)(0.0f);     if (0 < (MCNT)) { AV.s0 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+0][BI].q))[lane]; XDV.s0 = SLM[(BASE)+0][BI].d; }     if (1 < (MCNT)) { AV.s1 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+1][BI].q))[lane]; XDV.s1 = SLM[(BASE)+1][BI].d; }     if (2 < (MCNT)) { AV.s2 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+2][BI].q))[lane]; XDV.s2 = SLM[(BASE)+2][BI].d; }     if (3 < (MCNT)) { AV.s3 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+3][BI].q))[lane]; XDV.s3 = SLM[(BASE)+3][BI].d; }     if (4 < (MCNT)) { AV.s4 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+4][BI].q))[lane]; XDV.s4 = SLM[(BASE)+4][BI].d; }     if (5 < (MCNT)) { AV.s5 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+5][BI].q))[lane]; XDV.s5 = SLM[(BASE)+5][BI].d; }     if (6 < (MCNT)) { AV.s6 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+6][BI].q))[lane]; XDV.s6 = SLM[(BASE)+6][BI].d; }     if (7 < (MCNT)) { AV.s7 = ((__local const XMX_A_ELEM*)(SLM[(BASE)+7][BI].q))[lane]; XDV.s7 = SLM[(BASE)+7][BI].d; }
 
 #define XMX_STORE_Y8(Y, MBASE, N, R, MCNT, ACC)     if (0 < (MCNT)) (Y)[(ulong)((MBASE) + 0) * (N) + (R)] = (ACC).s0;     if (1 < (MCNT)) (Y)[(ulong)((MBASE) + 1) * (N) + (R)] = (ACC).s1;     if (2 < (MCNT)) (Y)[(ulong)((MBASE) + 2) * (N) + (R)] = (ACC).s2;     if (3 < (MCNT)) (Y)[(ulong)((MBASE) + 3) * (N) + (R)] = (ACC).s3;     if (4 < (MCNT)) (Y)[(ulong)((MBASE) + 4) * (N) + (R)] = (ACC).s4;     if (5 < (MCNT)) (Y)[(ulong)((MBASE) + 5) * (N) + (R)] = (ACC).s5;     if (6 < (MCNT)) (Y)[(ulong)((MBASE) + 6) * (N) + (R)] = (ACC).s6;     if (7 < (MCNT)) (Y)[(ulong)((MBASE) + 7) * (N) + (R)] = (ACC).s7;

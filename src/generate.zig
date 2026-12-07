@@ -2,10 +2,7 @@ const std = @import("std");
 const Engine = @import("engine.zig").Engine;
 const dflash_mod = @import("dflash.zig");
 const g = @import("geometry.zig");
-const tokenizer = @import("tokenizer.zig");
 const Io = std.Io;
-
-pub const CjkGuard = tokenizer.CjkGuard;
 
 pub const SampleConfig = struct {
     temperature: f32 = 1.0,
@@ -17,9 +14,6 @@ pub const SampleConfig = struct {
     think_budget: usize = 0,
     start_in_think: bool = false,
     seed: u64 = 0,
-    cjk_guard: CjkGuard = .auto,
-    ban_cjk: ?bool = null,
-    ignore_eos: bool = false,
 
     pub fn active(self: SampleConfig, in_think: bool) SampleConfig {
         if (in_think) {
@@ -80,31 +74,27 @@ fn recentRunawayPenalty(recent: []const u32, id: u32) f32 {
     return 1.5 * @as(f32, @floatFromInt(count - 9));
 }
 
-fn sampleLogitsSeenRecent(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng, seen: ?[]const bool, recent: []const u32, ban_mask: ?[]const bool) !u32 {
+fn sampleLogitsSeenRecent(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng, seen: ?[]const bool, recent: []const u32) !u32 {
     if (cfg.temperature <= 0.0) {
+        if (!std.math.isFinite(logits[0])) return error.NonFiniteLogits;
         var best: u32 = 0;
-        var best_v: f32 = -std.math.inf(f32);
-        for (logits, 0..) |v_raw, id| {
+        var best_v: f32 = logits[0] - recentRunawayPenalty(recent, 0);
+        for (logits[1..], 1..) |v_raw, id| {
             if (!std.math.isFinite(v_raw)) return error.NonFiniteLogits;
-            if (ban_mask != null and id < ban_mask.?.len and ban_mask.?[id]) continue;
             const v = v_raw - recentRunawayPenalty(recent, @intCast(id));
             if (v > best_v) {
                 best = @intCast(id);
                 best_v = v;
             }
         }
-        if (!std.math.isFinite(best_v)) return error.NonFiniteLogits;
         return best;
     }
     const Cand = struct { id: u32, v: f32 };
     const k = @min(@max(cfg.top_k, 1), 64);
     var top: [64]Cand = undefined;
     for (0..k) |i| top[i] = .{ .id = 0, .v = -std.math.inf(f32) };
-    const non_neg_pen = cfg.presence_penalty >= 0.0;
     for (logits, 0..) |v_raw, id| {
         if (!std.math.isFinite(v_raw)) continue;
-        if (non_neg_pen and v_raw <= top[k - 1].v) continue;
-        if (ban_mask != null and id < ban_mask.?.len and ban_mask.?[id]) continue;
         var v = if (seen != null and cfg.presence_penalty > 0.0 and seen.?[id]) v_raw - cfg.presence_penalty else v_raw;
         if (recent.len >= 10) v -= recentRunawayPenalty(recent, @intCast(id));
         if (v > top[k - 1].v) {
@@ -113,16 +103,11 @@ fn sampleLogitsSeenRecent(logits: []const f32, cfg: SampleConfig, rng: *std.Rand
             top[pos] = .{ .id = @intCast(id), .v = v };
         }
     }
-    if (!std.math.isFinite(top[0].v)) return error.NonFiniteLogits;
     const mx = top[0].v;
     const inv_t = 1.0 / cfg.temperature;
     var probs: [64]f32 = undefined;
     var sum: f32 = 0;
     for (0..k) |i| {
-        if (!std.math.isFinite(top[i].v)) {
-            probs[i] = 0;
-            continue;
-        }
         probs[i] = @exp((top[i].v - mx) * inv_t);
         sum += probs[i];
     }
@@ -131,7 +116,6 @@ fn sampleLogitsSeenRecent(logits: []const f32, cfg: SampleConfig, rng: *std.Rand
     var cum: f32 = 0;
     var cut: usize = 0;
     for (0..k) |i| {
-        if (!std.math.isFinite(top[i].v)) break;
         const p = probs[i] / sum;
         if (i > 0 and cfg.min_p > 0.0 and p < min_p_thresh) break;
         probs[i] = p;
@@ -148,26 +132,23 @@ fn sampleLogitsSeenRecent(logits: []const f32, cfg: SampleConfig, rng: *std.Rand
     return top[cut - 1].id;
 }
 
-fn sampleLogitsSeen(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng, seen: ?[]const bool, ban_mask: ?[]const bool) !u32 {
-    return sampleLogitsSeenRecent(logits, cfg, rng, seen, &.{}, ban_mask);
+fn sampleLogitsSeen(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng, seen: ?[]const bool) !u32 {
+    return sampleLogitsSeenRecent(logits, cfg, rng, seen, &.{});
 }
 
 fn sampleLogits(logits: []const f32, cfg: SampleConfig, rng: *std.Random.DefaultPrng) !u32 {
-    return sampleLogitsSeen(logits, cfg, rng, null, null);
+    return sampleLogitsSeen(logits, cfg, rng, null);
 }
 
-fn topKDist(logits: []const f32, cfg: SampleConfig, seen: ?[]const bool, ban_mask: ?[]const bool, out_ids: *[64]u32, out_p: *[64]f32) usize {
+fn topKDist(logits: []const f32, cfg: SampleConfig, seen: ?[]const bool, out_ids: *[64]u32, out_p: *[64]f32) usize {
     const k = @min(@max(cfg.top_k, 1), 64);
     var vals: [64]f32 = undefined;
     for (0..k) |j| {
         out_ids[j] = 0;
         vals[j] = -std.math.inf(f32);
     }
-    const non_neg_pen = cfg.presence_penalty >= 0.0;
     for (logits, 0..) |v_raw, id| {
         if (!std.math.isFinite(v_raw)) continue;
-        if (non_neg_pen and v_raw <= vals[k - 1]) continue;
-        if (ban_mask != null and id < ban_mask.?.len and ban_mask.?[id]) continue;
         const v = if (seen != null and cfg.presence_penalty > 0.0 and seen.?[id]) v_raw - cfg.presence_penalty else v_raw;
         if (v > vals[k - 1]) {
             var pos: usize = k - 1;
@@ -195,7 +176,6 @@ fn topKDist(logits: []const f32, cfg: SampleConfig, seen: ?[]const bool, ban_mas
     var cum: f32 = 0;
     var cut: usize = 0;
     for (0..k) |j| {
-        if (!std.math.isFinite(vals[j])) break;
         const p = out_p[j] / sum;
         if (j > 0 and cfg.min_p > 0.0 and p < min_p_thresh) break;
         out_p[j] = p;
@@ -208,38 +188,30 @@ fn topKDist(logits: []const f32, cfg: SampleConfig, seen: ?[]const bool, ban_mas
     return cut;
 }
 
-fn tokenProbSeen(logits: []const f32, target_id: u32, cfg: SampleConfig, seen: ?[]const bool, ban_mask: ?[]const bool) f32 {
-    if (ban_mask != null and target_id < ban_mask.?.len and ban_mask.?[target_id]) return 0.0;
+fn tokenProbSeen(logits: []const f32, target_id: u32, cfg: SampleConfig, seen: ?[]const bool) f32 {
     if (cfg.temperature <= 0.0) {
         var best: u32 = 0;
-        var best_v: f32 = -std.math.inf(f32);
-        for (logits, 0..) |v, id| {
-            if (ban_mask != null and id < ban_mask.?.len and ban_mask.?[id]) continue;
-            if (v > best_v) {
-                best = @intCast(id);
-                best_v = v;
-            }
-        }
-        return if (std.math.isFinite(best_v) and best == target_id) 1.0 else 0.0;
+        for (logits[1..], 1..) |v, id| if (v > logits[best]) { best = @intCast(id); };
+        return if (best == target_id) 1.0 else 0.0;
     }
     var ids: [64]u32 = undefined;
     var probs: [64]f32 = undefined;
-    const cut = topKDist(logits, cfg, seen, ban_mask, &ids, &probs);
+    const cut = topKDist(logits, cfg, seen, &ids, &probs);
     for (0..cut) |j| {
         if (ids[j] == target_id) return probs[j];
     }
     return 0.0;
 }
 
-fn sampleResidualSeen(target_logits: []const f32, draft_logits: []const f32, cfg: SampleConfig, seen: ?[]const bool, ban_mask: ?[]const bool, rng: *std.Random.DefaultPrng) !u32 {
+fn sampleResidualSeen(target_logits: []const f32, draft_logits: []const f32, cfg: SampleConfig, seen: ?[]const bool, rng: *std.Random.DefaultPrng) !u32 {
     var t_ids: [64]u32 = undefined;
     var t_p: [64]f32 = undefined;
-    const t_cut = topKDist(target_logits, cfg, seen, ban_mask, &t_ids, &t_p);
-    if (t_cut == 0) return sampleLogitsSeen(target_logits, cfg, rng, seen, ban_mask);
+    const t_cut = topKDist(target_logits, cfg, seen, &t_ids, &t_p);
+    if (t_cut == 0) return sampleLogitsSeen(target_logits, cfg, rng, seen);
 
     var d_ids: [64]u32 = undefined;
     var d_p: [64]f32 = undefined;
-    const d_cut = topKDist(draft_logits, cfg, seen, ban_mask, &d_ids, &d_p);
+    const d_cut = topKDist(draft_logits, cfg, seen, &d_ids, &d_p);
 
     var r_prob: [64]f32 = undefined;
     var r_sum: f32 = 0;
@@ -256,7 +228,7 @@ fn sampleResidualSeen(target_logits: []const f32, draft_logits: []const f32, cfg
         r_prob[j] = diff;
         r_sum += diff;
     }
-    if (r_sum <= 1e-7) return sampleLogitsSeen(target_logits, cfg, rng, seen, ban_mask);
+    if (r_sum <= 1e-7) return sampleLogitsSeen(target_logits, cfg, rng, seen);
     var u = rng.random().float(f32) * r_sum;
     for (0..t_cut) |j| {
         u -= r_prob[j];
@@ -265,144 +237,18 @@ fn sampleResidualSeen(target_logits: []const f32, draft_logits: []const f32, cfg
     return t_ids[t_cut - 1];
 }
 
-fn topKDistFromCands(
-    c_ids: []const u32,
-    c_vals: []const f32,
-    cfg: SampleConfig,
-    seen: ?[]const bool,
-    recent: []const u32,
-    ban_mask: ?[]const bool,
-    out_ids: *[64]u32,
-    out_p: *[64]f32,
-) usize {
-    const k = @min(@max(cfg.top_k, 1), 64);
-    var vals: [64]f32 = undefined;
-    for (0..k) |j| {
-        out_ids[j] = 0;
-        vals[j] = -std.math.inf(f32);
-    }
-    const non_neg_pen = cfg.presence_penalty >= 0.0;
-    for (c_ids, c_vals) |id, v_raw| {
-        if (!std.math.isFinite(v_raw)) continue;
-        if (non_neg_pen and v_raw <= vals[k - 1]) continue;
-        if (ban_mask != null and id < ban_mask.?.len and ban_mask.?[id]) continue;
-        var v = if (seen != null and cfg.presence_penalty > 0.0 and id < g.vocab and seen.?[id]) v_raw - cfg.presence_penalty else v_raw;
-        if (recent.len >= 10) v -= recentRunawayPenalty(recent, id);
-        if (v > vals[k - 1]) {
-            var pos: usize = k - 1;
-            while (pos > 0 and v > vals[pos - 1]) : (pos -= 1) {
-                vals[pos] = vals[pos - 1];
-                out_ids[pos] = out_ids[pos - 1];
-            }
-            vals[pos] = v;
-            out_ids[pos] = id;
-        }
-    }
-    if (!std.math.isFinite(vals[0])) return 0;
-    if (cfg.temperature <= 0.0) {
-        out_p[0] = 1.0;
-        return 1;
-    }
-    const inv_t = 1.0 / @max(cfg.temperature, 1e-5);
-    var sum: f32 = 0;
-    for (0..k) |j| {
-        if (!std.math.isFinite(vals[j])) {
-            out_p[j] = 0;
-            continue;
-        }
-        out_p[j] = @exp((vals[j] - vals[0]) * inv_t);
-        sum += out_p[j];
-    }
-    if (sum <= 0) return 0;
-    const min_p_thresh = (out_p[0] / sum) * cfg.min_p;
-    var cum: f32 = 0;
-    var cut: usize = 0;
-    for (0..k) |j| {
-        if (!std.math.isFinite(vals[j])) break;
-        const p = out_p[j] / sum;
-        if (j > 0 and cfg.min_p > 0.0 and p < min_p_thresh) break;
-        out_p[j] = p;
-        cum += p;
-        cut = j + 1;
-        if (cum >= cfg.top_p) break;
-    }
-    if (cut == 0) cut = 1;
-    for (0..cut) |j| out_p[j] /= cum;
-    return cut;
-}
-
-fn sampleCands(
-    c_ids: []const u32,
-    c_vals: []const f32,
-    cfg: SampleConfig,
-    seen: ?[]const bool,
-    recent: []const u32,
-    ban_mask: ?[]const bool,
-    rng: *std.Random.DefaultPrng,
-) !u32 {
-    var ids: [64]u32 = undefined;
-    var probs: [64]f32 = undefined;
-    const cut = topKDistFromCands(c_ids, c_vals, cfg, seen, recent, ban_mask, &ids, &probs);
-    if (cut == 0) return error.NonFiniteLogits;
-    if (cfg.temperature <= 0.0 or cut == 1) return ids[0];
-    var u = rng.random().float(f32);
-    for (0..cut) |j| {
-        u -= probs[j];
-        if (u <= 0.0) return ids[j];
-    }
-    return ids[cut - 1];
-}
-
-fn sampleResidualDflashDist(
-    t_ids: []const u32,
-    t_p: []const f32,
-    cand_ids: *const [dflash_mod.selector_top_k]u32,
-    q_row: *const [dflash_mod.selector_top_k]f32,
-    rng: *std.Random.DefaultPrng,
-) u32 {
-    var r_prob: [64]f32 = undefined;
-    var r_sum: f32 = 0.0;
-    for (t_ids, t_p, 0..) |tid, tp, j| {
-        var qd: f32 = 0.0;
-        for (0..dflash_mod.selector_top_k) |c| {
-            if (cand_ids[c] == tid) {
-                qd = q_row[c];
-                break;
-            }
-        }
-        const diff = @max(0.0, tp - qd);
-        r_prob[j] = diff;
-        r_sum += diff;
-    }
-    if (r_sum <= 1e-7) {
-        var u = rng.random().float(f32);
-        for (t_ids, t_p) |tid, tp| {
-            u -= tp;
-            if (u <= 0.0) return tid;
-        }
-        return t_ids[t_ids.len - 1];
-    }
-    var u = rng.random().float(f32) * r_sum;
-    for (t_ids, 0..) |tid, j| {
-        u -= r_prob[j];
-        if (u <= 0.0) return tid;
-    }
-    return t_ids[t_ids.len - 1];
-}
-
 fn sampleResidualDflash(
     target_logits: []const f32,
     cand_ids: *const [dflash_mod.selector_top_k]u32,
     q_row: *const [dflash_mod.selector_top_k]f32,
     cfg: SampleConfig,
     seen: ?[]const bool,
-    ban_mask: ?[]const bool,
     rng: *std.Random.DefaultPrng,
 ) !u32 {
     var t_ids: [64]u32 = undefined;
     var t_p: [64]f32 = undefined;
-    const t_cut = topKDist(target_logits, cfg, seen, ban_mask, &t_ids, &t_p);
-    if (t_cut == 0) return sampleLogitsSeen(target_logits, cfg, rng, seen, ban_mask);
+    const t_cut = topKDist(target_logits, cfg, seen, &t_ids, &t_p);
+    if (t_cut == 0) return sampleLogitsSeen(target_logits, cfg, rng, seen);
     var r_prob: [64]f32 = undefined;
     var r_sum: f32 = 0.0;
     for (0..t_cut) |j| {
@@ -418,7 +264,7 @@ fn sampleResidualDflash(
         r_prob[j] = diff;
         r_sum += diff;
     }
-    if (r_sum <= 1e-7) return sampleLogitsSeen(target_logits, cfg, rng, seen, ban_mask);
+    if (r_sum <= 1e-7) return sampleLogitsSeen(target_logits, cfg, rng, seen);
     var u = rng.random().float(f32) * r_sum;
     for (0..t_cut) |j| {
         u -= r_prob[j];
@@ -483,8 +329,6 @@ pub fn runEx(
     }
     var off: usize = 0;
     var next_log: usize = 2048;
-    var macro_scratch: ?Engine.MacroScratch = null;
-    defer if (macro_scratch) |*ms| ms.deinit(engine);
     while (off < suffix.len) {
         if (engine.isCancelled()) {
             if (reused > 0 and engine.ckpt_valid and engine.ckpt_tokens.items.len == reused) {
@@ -500,10 +344,7 @@ pub fn runEx(
         if (can_macro) {
             const take: usize = @min(g.macro_prefill_max, @min(rem, engine.qsa_rows - (reused + off)));
             const is_last = (off + take == suffix.len);
-            if (macro_scratch == null) {
-                macro_scratch = try Engine.MacroScratch.init(engine, @min(g.macro_prefill_max, suffix.len));
-            }
-            engine.forwardPrefillMacroWithScratch(suffix[off..][0..take], is_last, &macro_scratch.?) catch |err| {
+            engine.forwardPrefillMacro(suffix[off..][0..take], is_last) catch |err| {
                 if (err == error.ClientDisconnected) {
                     if (reused > 0 and engine.ckpt_valid and engine.ckpt_tokens.items.len == reused) {
                         engine.restorePrefillCheckpoint() catch { engine.reset() catch {}; engine.ckpt_valid = false; };
@@ -568,48 +409,15 @@ pub fn runEx(
     var think_start_idx: usize = 0;
     var think_tok_count: usize = 0;
 
-    const ban_cjk: bool = switch (sample_cfg.cjk_guard) {
-        .on => true,
-        .off => false,
-        .auto => sample_cfg.ban_cjk orelse blk: {
-            var has_cjk_prompt = false;
-            for (prompt) |pid| {
-                if (pid < engine.tokenizer.cjk_flags.len and engine.tokenizer.cjk_flags[pid]) {
-                    has_cjk_prompt = true;
-                    break;
-                }
-            }
-            break :blk !has_cjk_prompt;
-        },
-    };
-    var ban_owned: ?[]bool = null;
-    defer if (ban_owned) |bo| alloc.free(bo);
-    const ban_mask: ?[]const bool = if (sample_cfg.ignore_eos) blk_bm: {
-        const bm = try alloc.alloc(bool, g.vocab);
-        if (ban_cjk) {
-            const n = @min(bm.len, engine.tokenizer.cjk_flags.len);
-            @memcpy(bm[0..n], engine.tokenizer.cjk_flags[0..n]);
-            if (n < bm.len) @memset(bm[n..], false);
-        } else {
-            @memset(bm, false);
-        }
-        if (engine.tokenizer.eos < bm.len) bm[engine.tokenizer.eos] = true;
-        if (eot) |eid| if (eid < bm.len) {
-            bm[eid] = true;
-        };
-        ban_owned = bm;
-        break :blk_bm bm;
-    } else if (ban_cjk) engine.tokenizer.cjk_flags else null;
-
     var i: usize = 0;
     if (engine.dflash) |df| {
-        if (engine.qsa_gpu and engine.tokens.items.len + dflash_mod.block_size <= engine.qsa_rows) {
+        if (engine.qsa_gpu and engine.tokens.items.len + dflash_mod.block_size <= engine.qsa_rows and sample_cfg.think_budget == 0) {
             engine.setUsmActive(false);
             engine.dflash_tap_start = 0;
             df.total_steps = 0;
             df.total_accepted = 0;
 
-            var anchor = try sampleLogitsSeen(engine.logits, sample_cfg.active(in_think_gen), &rng, seen_tok, ban_mask);
+            var anchor = try sampleLogitsSeen(engine.logits, sample_cfg.active(in_think_gen), &rng, seen_tok);
             if (anchor == engine.tokenizer.eos or eot == anchor) {
                 reason = "stop";
                 i = limit;
@@ -622,10 +430,6 @@ pub fn runEx(
                     in_think_gen = false;
                 } else if (think_start_id != null and anchor == think_start_id.?) {
                     in_think_gen = true;
-                    think_start_idx = ids.items.len;
-                    think_tok_count = 0;
-                } else if (in_think_gen) {
-                    think_tok_count += 1;
                 }
                 i += 1;
             }
@@ -637,19 +441,14 @@ pub fn runEx(
             var win_draft_ns: u64 = 0;
             var win_verify_ns: u64 = 0;
             var win_rb_ns: u64 = 0;
-            const cands_per_row = dflash_mod.topk_chunks * dflash_mod.selector_top_k;
-            const verify_ids: [*]const u32 = @ptrCast(@alignCast(engine.verify_topk_ids_pin.?));
-            const verify_vals: [*]const f32 = @ptrCast(@alignCast(engine.verify_topk_vals_pin.?));
 
             while (i < limit) {
-                if (engine.isCancelled()) return error.ClientDisconnected;
                 const rem = limit - i;
                 const pos0 = engine.tokens.items.len;
                 const step_cfg = sample_cfg.active(in_think_gen);
                 if (rem < 2 or pos0 + dflash_mod.block_size > engine.qsa_rows or pos0 + dflash_mod.block_size > engine.context) {
                     try engine.forward(anchor, true);
-                    const recent_slice = if (ids.items.len > 32) ids.items[ids.items.len - 32 ..] else ids.items;
-                    const next_id = try sampleLogitsSeenRecent(engine.logits, step_cfg, &rng, seen_tok, recent_slice, ban_mask);
+                    const next_id = try sampleLogitsSeen(engine.logits, step_cfg, &rng, seen_tok);
                     if (next_id == engine.tokenizer.eos or eot == next_id) {
                         reason = "stop";
                         break;
@@ -662,8 +461,6 @@ pub fn runEx(
                         in_think_gen = false;
                     } else if (think_start_id != null and next_id == think_start_id.?) {
                         in_think_gen = true;
-                        think_start_idx = ids.items.len;
-                        think_tok_count = 0;
                     }
                     anchor = next_id;
                     i += 1;
@@ -684,7 +481,6 @@ pub fn runEx(
                     step_cfg.min_p,
                     step_cfg.presence_penalty,
                     seen_tok,
-                    ban_mask,
                     &rng,
                     &draft_out,
                 );
@@ -697,24 +493,17 @@ pub fn runEx(
                 const tv1 = Io.Clock.awake.now(io);
                 win_verify_ns += @intCast(td1.durationTo(tv1).nanoseconds);
 
-                const recent_slice = if (ids.items.len > 32) ids.items[ids.items.len - 32 ..] else ids.items;
+                const all_logits = engine.verify_logits_host.?;
                 var accepted: usize = 0;
                 var bonus_token: u32 = 0;
                 var hit_stop = false;
-                var verify_in_think = in_think_gen;
 
                 for (0..m - 1) |t| {
-                    const c_ids = verify_ids[t * cands_per_row ..][0..cands_per_row];
-                    const c_vals = verify_vals[t * cands_per_row ..][0..cands_per_row];
+                    const t_logits = all_logits[t * g.vocab ..][0..g.vocab];
                     const d_tok = draft_out.tokens[t];
-                    const verify_cfg = sample_cfg.active(verify_in_think);
-                    var t_ids: [64]u32 = undefined;
-                    var t_p: [64]f32 = undefined;
-                    const t_cut = topKDistFromCands(c_ids, c_vals, verify_cfg, seen_tok, recent_slice, ban_mask, &t_ids, &t_p);
-                    if (t_cut == 0) return error.NonFiniteLogits;
-
+                    const verify_cfg = sample_cfg.active(in_think_gen);
                     if (verify_cfg.temperature <= 0.0) {
-                        const best = t_ids[0];
+                        const best = try sampleLogitsSeen(t_logits, verify_cfg, &rng, seen_tok);
                         if (best == d_tok) {
                             accepted += 1;
                             if (d_tok == engine.tokenizer.eos or eot == d_tok) {
@@ -723,22 +512,16 @@ pub fn runEx(
                             }
                             if (d_tok < g.vocab) seen_tok[d_tok] = true;
                             if (think_end_id != null and d_tok == think_end_id.?) {
-                                verify_in_think = false;
+                                in_think_gen = false;
                             } else if (think_start_id != null and d_tok == think_start_id.?) {
-                                verify_in_think = true;
+                                in_think_gen = true;
                             }
                         } else {
                             bonus_token = best;
                             break;
                         }
                     } else {
-                        var p_d: f32 = 0.0;
-                        for (0..t_cut) |j| {
-                            if (t_ids[j] == d_tok) {
-                                p_d = t_p[j];
-                                break;
-                            }
-                        }
+                        const p_d = tokenProbSeen(t_logits, d_tok, verify_cfg, seen_tok);
                         const q_d = @max(draft_out.q_rows[t][draft_out.chosen_idx[t]], 1e-12);
                         const u = rng.random().float(f32);
                         if (u * q_d < p_d) {
@@ -749,20 +532,19 @@ pub fn runEx(
                             }
                             if (d_tok < g.vocab) seen_tok[d_tok] = true;
                             if (think_end_id != null and d_tok == think_end_id.?) {
-                                verify_in_think = false;
+                                in_think_gen = false;
                             } else if (think_start_id != null and d_tok == think_start_id.?) {
-                                verify_in_think = true;
+                                in_think_gen = true;
                             }
                         } else {
-                            bonus_token = sampleResidualDflashDist(t_ids[0..t_cut], t_p[0..t_cut], &draft_out.cand_ids[t], &draft_out.q_rows[t], &rng);
+                            bonus_token = try sampleResidualDflash(t_logits, &draft_out.cand_ids[t], &draft_out.q_rows[t], verify_cfg, seen_tok, &rng);
                             break;
                         }
                     }
                 }
                 if (!hit_stop and accepted == m - 1) {
-                    const c_ids = verify_ids[(m - 1) * cands_per_row ..][0..cands_per_row];
-                    const c_vals = verify_vals[(m - 1) * cands_per_row ..][0..cands_per_row];
-                    bonus_token = try sampleCands(c_ids, c_vals, sample_cfg.active(verify_in_think), seen_tok, recent_slice, ban_mask, &rng);
+                    const last_logits = all_logits[(m - 1) * g.vocab ..][0..g.vocab];
+                    bonus_token = try sampleLogitsSeen(last_logits, sample_cfg.active(in_think_gen), &rng, seen_tok);
                 }
 
                 const k_acc = accepted + 1;
@@ -776,8 +558,6 @@ pub fn runEx(
                 step_cnt += 1;
                 step_acc_sum += k_acc;
 
-                var force_close_think = false;
-                var last_piece: []const u8 = "";
                 for (0..accepted) |t| {
                     const tok = draft_out.tokens[t];
                     if (tok == engine.tokenizer.eos or eot == tok) {
@@ -785,18 +565,9 @@ pub fn runEx(
                         hit_stop = true;
                         break;
                     }
-                    last_piece = try appendDecoded(engine, alloc, &buf, tok);
-                    if (cb) |callback| try callback.on_piece(callback.ctx, last_piece);
+                    const piece = try appendDecoded(engine, alloc, &buf, tok);
+                    if (cb) |callback| try callback.on_piece(callback.ctx, piece);
                     try ids.append(alloc, tok);
-                    if (think_end_id != null and tok == think_end_id.?) {
-                        in_think_gen = false;
-                    } else if (think_start_id != null and tok == think_start_id.?) {
-                        in_think_gen = true;
-                        think_start_idx = ids.items.len;
-                        think_tok_count = 0;
-                    } else if (in_think_gen) {
-                        think_tok_count += 1;
-                    }
                     i += 1;
                     if (i >= limit) break;
                 }
@@ -806,54 +577,19 @@ pub fn runEx(
                     reason = "stop";
                     break;
                 }
-                last_piece = try appendDecoded(engine, alloc, &buf, bonus_token);
-                if (cb) |callback| try callback.on_piece(callback.ctx, last_piece);
+                const bpiece = try appendDecoded(engine, alloc, &buf, bonus_token);
+                if (cb) |callback| try callback.on_piece(callback.ctx, bpiece);
                 try ids.append(alloc, bonus_token);
                 if (bonus_token < g.vocab) seen_tok[bonus_token] = true;
                 if (think_end_id != null and bonus_token == think_end_id.?) {
                     in_think_gen = false;
                 } else if (think_start_id != null and bonus_token == think_start_id.?) {
                     in_think_gen = true;
-                    think_start_idx = ids.items.len;
-                    think_tok_count = 0;
-                } else if (in_think_gen) {
-                    think_tok_count += 1;
-                    const loop_period: ?usize = if (think_tok_count >= 24 and think_end_id != null)
-                        detectThinkingLoop(ids.items[think_start_idx..])
-                    else
-                        null;
-                    const budget_hit = (sample_cfg.think_budget > 0 and think_tok_count >= sample_cfg.think_budget and think_end_id != null) and
-                        ((last_piece.len > 0 and (last_piece[last_piece.len - 1] == '\n' or last_piece[last_piece.len - 1] == '.')) or think_tok_count >= sample_cfg.think_budget + 128);
-                    if (loop_period != null or budget_hit) {
-                        force_close_think = true;
-                        if (loop_period) |lp| {
-                            std.debug.print("[loop-guard] detected {d}-token thinking loop at {d} tokens — cleanly closed </think>\n", .{ lp, think_tok_count });
-                        } else {
-                            std.debug.print("[think-budget] cleanly closed </think> at {d} tokens\n", .{think_tok_count});
-                        }
-                    }
-                } else if (!sample_cfg.ignore_eos and ids.items.len >= 32) {
-                    if (detectOutputLoop(ids.items)) |lp| {
-                        std.debug.print("[loop-guard] detected {d}-token output loop at {d} tokens — stopping cleanly\n", .{ lp, ids.items.len });
-                        reason = "stop";
-                        break;
-                    }
                 }
+                anchor = bonus_token;
                 i += 1;
-                if (force_close_think and i < limit) {
-                    try engine.forward(bonus_token, false);
-                    const tid_end = think_end_id.?;
-                    const end_piece = try appendDecoded(engine, alloc, &buf, tid_end);
-                    if (cb) |callback| try callback.on_piece(callback.ctx, end_piece);
-                    try ids.append(alloc, tid_end);
-                    in_think_gen = false;
-                    anchor = tid_end;
-                    i += 1;
-                } else {
-                    anchor = bonus_token;
-                }
 
-                if (engine.profile_detail and step_cnt >= 16) {
+                if (engine.profile_detail and step_cnt >= 32) {
                     const s_f: f64 = @floatFromInt(step_cnt);
                     const al = @as(f64, @floatFromInt(step_acc_sum)) / s_f;
                     const d_ms = @as(f64, @floatFromInt(win_draft_ns)) / (s_f * 1e6);
@@ -881,7 +617,7 @@ pub fn runEx(
     }
     while (i < limit) {
         const recent_slice = if (ids.items.len > 32) ids.items[ids.items.len - 32 ..] else ids.items;
-        const id = try sampleLogitsSeenRecent(engine.logits, sample_cfg.active(in_think_gen), &rng, seen_tok, recent_slice, ban_mask);
+        const id = try sampleLogitsSeenRecent(engine.logits, sample_cfg.active(in_think_gen), &rng, seen_tok, recent_slice);
         if (id == engine.tokenizer.eos or eot == id) {
             reason = "stop";
             break;
@@ -928,7 +664,7 @@ pub fn runEx(
             }
         } else {
             // Output / tool-call degenerate loop guard (prevents runaway single-digit or phrase loops).
-            if (!sample_cfg.ignore_eos and ids.items.len >= 32) {
+            if (ids.items.len >= 32) {
                 if (detectOutputLoop(ids.items)) |lp| {
                     std.debug.print("[loop-guard] detected {d}-token output loop at {d} tokens — stopping cleanly\n", .{ lp, ids.items.len });
                     reason = "stop";
@@ -1109,26 +845,4 @@ test "detectOutputLoop catches single-token and phrase output spirals cleanly" {
         for (0..16) |j| phrase[rep * 16 + j] = @intCast(500 + j);
     }
     try std.testing.expectEqual(@as(?usize, 16), detectOutputLoop(&phrase));
-}
-
-test "ban_mask strictly prevents sampling banned tokens in greedy, stochastic, and topKDist paths" {
-    const logits = [_]f32{ 50.0, 1.0, 2.5, 40.0, 2.4 };
-    const ban = [_]bool{ true, false, false, true, false };
-    var rng = std.Random.DefaultPrng.init(42);
-
-    // Greedy must skip indices 0 (50.0) and 3 (40.0) and pick index 2 (2.5).
-    const g_id = try sampleLogitsSeenRecent(&logits, .{ .temperature = 0.0 }, &rng, null, &.{}, &ban);
-    try std.testing.expectEqual(@as(u32, 2), g_id);
-
-    // Stochastic sampling across 100 draws must never pick banned tokens 0 or 3.
-    const cfg: SampleConfig = .{ .temperature = 1.0, .top_p = 1.0, .min_p = 0.0, .top_k = 20, .presence_penalty = 0.0 };
-    for (0..100) |_| {
-        const s_id = try sampleLogitsSeenRecent(&logits, cfg, &rng, null, &.{}, &ban);
-        try std.testing.expect(!ban[s_id]);
-    }
-
-    // tokenProbSeen must report 0.0 probability for banned tokens and exclude them from topKDist.
-    try std.testing.expectEqual(@as(f32, 0.0), tokenProbSeen(&logits, 0, cfg, null, &ban));
-    try std.testing.expectEqual(@as(f32, 0.0), tokenProbSeen(&logits, 3, cfg, null, &ban));
-    try std.testing.expect(tokenProbSeen(&logits, 2, cfg, null, &ban) > 0.0);
 }

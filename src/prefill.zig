@@ -35,13 +35,6 @@ pub fn mixBatched(self: *Engine, h: Hc, x: [*]const u8, out: [*]u8, inject: [*]u
 pub fn mixBatchedQ8(self: *Engine, h: Hc, x: [*]const u8, out: [*]u8, xq_out: [*]u8, inject: [*]u8, m: usize) !void {
     const b = &self.batch;
     try self.device.hcNormQ8Batched(x, h.norm_dev, b.norm, b.act, hidden, m);
-    const up_codec: gguf.GgmlType = @fromBackingInt(@intCast(h.up.codec));
-    const can_fuse_down = m <= 8 and gpu.Gpu.isMultiCodec(h.down.codec) and (h.inject == null or gpu.Gpu.isMultiCodec(h.inject.?.codec));
-    if (can_fuse_down and up_codec == .q8_xe2 and g.rank == 256) {
-        try self.device.hcDownInjectSiluSmallM(h.down, h.inject, b.norm, b.act, b.low, inject, g.rank, if (h.inject != null) g.streams else 0, residual, m);
-        try self.device.hcUpReduceQ8SmallM(h.up, b.low, b.norm, out, xq_out, hidden, g.rank, m);
-        return;
-    }
     try self.device.gemmBatched(h.down, b.norm, b.act, m, residual, b.low, g.rank);
     if (h.inject) |w| try self.device.gemmBatched(w, b.norm, b.act, m, residual, inject, g.streams);
     try self.device.hcPrepareQ8Batched(b.low, inject, b.act, g.rank, g.streams, m);
@@ -52,13 +45,6 @@ pub fn mixBatchedQ8(self: *Engine, h: Hc, x: [*]const u8, out: [*]u8, xq_out: [*
 pub fn scatterMixBatchedQ8(self: *Engine, h: Hc, x: [*]u8, upd: [*]const u8, out: [*]u8, xq_out: [*]u8, inject: [*]u8, m: usize) !void {
     const b = &self.batch;
     try self.device.hcScatterNormQ8Batched(x, upd, inject, h.norm_dev, b.norm, b.act, hidden, m);
-    const up_codec: gguf.GgmlType = @fromBackingInt(@intCast(h.up.codec));
-    const can_fuse_down = m <= 8 and gpu.Gpu.isMultiCodec(h.down.codec) and (h.inject == null or gpu.Gpu.isMultiCodec(h.inject.?.codec));
-    if (can_fuse_down and up_codec == .q8_xe2 and g.rank == 256) {
-        try self.device.hcDownInjectSiluSmallM(h.down, h.inject, b.norm, b.act, b.low, inject, g.rank, if (h.inject != null) g.streams else 0, residual, m);
-        try self.device.hcUpReduceQ8SmallM(h.up, b.low, b.norm, out, xq_out, hidden, g.rank, m);
-        return;
-    }
     try self.device.gemmBatched(h.down, b.norm, b.act, m, residual, b.low, g.rank);
     if (h.inject) |w| try self.device.gemmBatched(w, b.norm, b.act, m, residual, inject, g.streams);
     try self.device.hcPrepareQ8Batched(b.low, inject, b.act, g.rank, g.streams, m);
@@ -204,7 +190,86 @@ pub fn stageExpertsBurst(
     try self.device.driver.signalCopyDone(slot_idx);
 }
 
+const PrefillKind = enum { batch, macro };
+
+const PrefillJob = struct {
+    st: *Engine,
+    tokens: []const u32,
+    x_in: []const f32,
+    want_logits: bool,
+    kind: PrefillKind,
+};
+
 pub fn forwardPrefillBatch(self: *Engine, tokens: []const u32, want_logits: bool) !void {
+    try runPrefillStage(self, tokens, want_logits, null, .batch);
+    if (want_logits and self.next_stage != null) try self.drainPipeline();
+}
+
+pub fn forwardPrefillMacro(self: *Engine, tokens: []const u32, want_logits: bool) !void {
+    try runPrefillStage(self, tokens, want_logits, null, .macro);
+    if (want_logits and self.next_stage != null) try self.drainPipeline();
+}
+
+fn prefillWorker(job: PrefillJob) void {
+    if (job.st.pf_err != null) return;
+    runPrefillStage(job.st, job.tokens, job.want_logits, job.x_in, job.kind) catch |err| {
+        job.st.pf_err = err;
+    };
+}
+
+/// Run this stage's slice of layers for one prefill chunk, then hand the residual
+/// stream to the next stage on a worker thread so this GPU can start the next chunk
+/// while the downstream GPU is still busy (pipelined prefill across cards).
+fn runPrefillStage(self: *Engine, tokens: []const u32, want_logits: bool, x_in: ?[]const f32, kind: PrefillKind) anyerror!void {
+    const m = tokens.len;
+    var x_out: ?[]f32 = null;
+    var job_tokens: []const u32 = tokens;
+    if (self.next_stage != null) {
+        // Double-buffered: the job that last used this buffer was joined before the
+        // previous job (which uses the other buffer) was spawned.
+        const cur = self.pf_handoff_cur;
+        const need = m * residual;
+        if (self.pf_handoff[cur].len < need) {
+            if (self.pf_handoff[cur].len > 0) self.alloc.free(self.pf_handoff[cur]);
+            self.pf_handoff[cur] = &.{};
+            self.pf_handoff[cur] = try self.alloc.alloc(f32, need);
+        }
+        if (self.pf_tokens[cur].len < m) {
+            if (self.pf_tokens[cur].len > 0) self.alloc.free(self.pf_tokens[cur]);
+            self.pf_tokens[cur] = &.{};
+            self.pf_tokens[cur] = try self.alloc.alloc(u32, m);
+        }
+        @memcpy(self.pf_tokens[cur][0..m], tokens);
+        x_out = self.pf_handoff[cur][0..need];
+        job_tokens = self.pf_tokens[cur][0..m];
+    }
+    {
+        self.device.acquire();
+        defer self.device.release();
+        switch (kind) {
+            .batch => try prefillBatchLocal(self, tokens, want_logits, x_in, x_out),
+            .macro => try prefillMacroLocal(self, tokens, want_logits, x_in, x_out),
+        }
+    }
+    if (self.next_stage) |nx| {
+        if (nx.pf_thread) |t| {
+            t.join();
+            nx.pf_thread = null;
+        }
+        if (nx.pf_err) |err| {
+            nx.pf_err = null;
+            return err;
+        }
+        self.pf_handoff_cur ^= 1;
+        const job: PrefillJob = .{ .st = nx, .tokens = job_tokens, .x_in = x_out.?, .want_logits = want_logits, .kind = kind };
+        nx.pf_thread = std.Thread.spawn(.{}, prefillWorker, .{job}) catch blk: {
+            try runPrefillStage(nx, job_tokens, want_logits, x_out.?, kind);
+            break :blk null;
+        };
+    }
+}
+
+fn prefillBatchLocal(self: *Engine, tokens: []const u32, want_logits: bool, x_in: ?[]const f32, x_out: ?[]f32) !void {
     const m = tokens.len;
     if (m == 0 or m > g.prefill_chunk) return error.InvalidSettings;
     const pos0 = self.tokens.items.len;
@@ -219,21 +284,25 @@ pub fn forwardPrefillBatch(self: *Engine, tokens: []const u32, want_logits: bool
     const bucket_tok: [*]i32 = @ptrCast(@alignCast(b.host_bucket_tok.?));
     const bucket_w: [*]f32 = @ptrCast(@alignCast(b.host_bucket_w.?));
 
-    const t_emb = self.embedding;
-    const raw_emb = self.embedding_data;
-    const emb_row = t_emb.ggml_type.rowBytes(hidden);
-    for (tokens, 0..) |tok_id, ti| {
-        if (tok_id >= g.vocab) return error.InvalidToken;
-        const dst = host_xf[ti * residual ..][0..residual];
-        if (self.vision_embeds) |ve| if (self.image_pad_id == tok_id and (self.vision_cursor + 1) * hidden <= ve.len) {
-            @memcpy(dst[0..hidden], ve[self.vision_cursor * hidden ..][0..hidden]);
-            self.vision_cursor += 1;
-        } else {
-            quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
-        } else {
-            quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
+    if (x_in) |xs| {
+        @memcpy(host_xf[0 .. m * residual], xs[0 .. m * residual]);
+    } else {
+        const t_emb = self.embedding;
+        const raw_emb = self.embedding_data;
+        const emb_row = t_emb.ggml_type.rowBytes(hidden);
+        for (tokens, 0..) |tok_id, ti| {
+            if (tok_id >= g.vocab) return error.InvalidToken;
+            const dst = host_xf[ti * residual ..][0..residual];
+            if (self.vision_embeds) |ve| if (self.image_pad_id == tok_id and (self.vision_cursor + 1) * hidden <= ve.len) {
+                @memcpy(dst[0..hidden], ve[self.vision_cursor * hidden ..][0..hidden]);
+                self.vision_cursor += 1;
+            } else {
+                quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
+            } else {
+                quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
+            }
+            for (1..g.streams) |s| @memcpy(dst[s * hidden ..][0..hidden], dst[0..hidden]);
         }
-        for (1..g.streams) |s| @memcpy(dst[s * hidden ..][0..hidden], dst[0..hidden]);
     }
     try self.device.driver.copyQueued(b.x, b.host_x.?, m * residual * f32_bytes);
 
@@ -248,7 +317,7 @@ pub fn forwardPrefillBatch(self: *Engine, tokens: []const u32, want_logits: bool
     const df_fpb_tmp: ?[]f32 = if (df_fpb_host) try self.alloc.alloc(f32, m * hidden) else null;
     defer if (df_fpb_tmp) |buf| self.alloc.free(buf);
     var pf_clk = Io.Clock.awake.now(self.io);
-    for (&self.layers, 0..) |*layer, l| {
+    for (self.layers[self.layer_lo..self.layer_hi], self.layer_lo..) |*layer, l| {
 
         if (l == g.ple_layer) {
             const p = self.ple_weights;
@@ -563,7 +632,10 @@ pub fn forwardPrefillBatch(self: *Engine, tokens: []const u32, want_logits: bool
         try self.device.hcScatterBatched(b.x, b.update, b.inject, m);
     }
 
-    if (want_logits) {
+    if (x_out) |xo| {
+        try self.device.driver.copySync(b.host_x.?, b.x, m * residual * f32_bytes);
+        @memcpy(xo[0 .. m * residual], host_xf[0 .. m * residual]);
+    } else if (want_logits) {
         const last_x = b.x + (m - 1) * residual * f32_bytes;
         try self.mixDevice(self.head, last_x, self.dev.input, self.dev.inject);
         try self.device.quantAct(self.dev.input, hidden);
@@ -595,120 +667,9 @@ pub fn forwardPrefillBatch(self: *Engine, tokens: []const u32, want_logits: bool
     self.tokens.appendSliceAssumeCapacity(tokens);
 }
 
-pub const MacroScratch = struct {
-    cap: usize,
-    host_ids_raw: [*]u8,
-    host_w_raw: [*]u8,
-    macro_x_dev: ?[*]u8,
-    macro_inj_dev: ?[*]u8,
-    gpu_macro_res: bool,
-    macro_x_raw: ?[*]u8,
-    macro_inj_raw: ?[*]u8,
-    macro_upd_raw: ?[*]u8,
-    macro_k_f16: ?[*]u8,
-    macro_v_f16: ?[*]u8,
-    macro_kv_ok: bool,
-    macro_hq_dev: ?[*]u8,
-    macro_tasks_dev: ?[*]u8,
-    macro_tasks_host_raw: ?[*]u8,
-    batch_moe_ready: bool,
-
-    pub fn init(self: *Engine, cap_tokens: usize) !MacroScratch {
-        const cap: usize = @min(@as(usize, g.macro_prefill_max), @max(cap_tokens, 1));
-        const f32_bytes = @sizeOf(f32);
-        const route_count = cap * (g.routed + 1);
-
-        const host_ids_raw = try self.device.driver.allocHost(route_count * @sizeOf(i32), 64);
-        errdefer self.device.driver.freeMem(host_ids_raw);
-        const host_w_raw = try self.device.driver.allocHost(route_count * f32_bytes, 64);
-        errdefer self.device.driver.freeMem(host_w_raw);
-
-        const macro_x_dev: ?[*]u8 = self.device.driver.allocDevice(cap * residual * f32_bytes, 64) catch null;
-        errdefer if (macro_x_dev) |p| self.device.driver.freeMem(p);
-        const macro_inj_dev: ?[*]u8 = if (macro_x_dev != null) (self.device.driver.allocDevice(cap * g.streams * f32_bytes, 64) catch null) else null;
-        errdefer if (macro_inj_dev) |p| self.device.driver.freeMem(p);
-        const gpu_macro_res = (macro_x_dev != null and macro_inj_dev != null);
-
-        // Only allocate 420 MiB of pinned Host residual scratch if VRAM couldn't hold macro_x_dev.
-        var macro_x_raw: ?[*]u8 = null;
-        var macro_inj_raw: ?[*]u8 = null;
-        var macro_upd_raw: ?[*]u8 = null;
-        errdefer {
-            if (macro_upd_raw) |p| self.device.driver.freeMem(p);
-            if (macro_inj_raw) |p| self.device.driver.freeMem(p);
-            if (macro_x_raw) |p| self.device.driver.freeMem(p);
-        }
-        if (!gpu_macro_res) {
-            macro_x_raw = try self.device.driver.allocHost(cap * residual * f32_bytes, 64);
-            macro_inj_raw = try self.device.driver.allocHost(cap * g.streams * f32_bytes, 64);
-            macro_upd_raw = try self.device.driver.allocHost(cap * hidden * f32_bytes, 64);
-        }
-
-        // Shared temporary FP16 K/V buffer across all QSA layers -> 100% FP16 XMX FlashAttention + 1x Viterbi seal per layer!
-        const macro_kv_bytes = g.kv_heads * cap * g.head_dim * @sizeOf(u16);
-        const macro_k_f16: ?[*]u8 = self.device.driver.allocDevice(macro_kv_bytes, 64) catch null;
-        errdefer if (macro_k_f16) |p| self.device.driver.freeMem(p);
-        const macro_v_f16: ?[*]u8 = if (macro_k_f16 != null) (self.device.driver.allocDevice(macro_kv_bytes, 64) catch null) else null;
-        errdefer if (macro_v_f16) |p| self.device.driver.freeMem(p);
-        const macro_kv_ok = (macro_k_f16 != null and macro_v_f16 != null);
-
-        // Batched fused-Q8 MoE scratch (10 MiB Hq + 64 KiB task list) -> 516 serial launches -> 18 launches/layer!
-        const max_batch_hq_tok: usize = 16384;
-        const max_batch_tasks: usize = 4096;
-        const hq_tok_bytes: usize = (g.feed_forward / 32) * 40;
-        const macro_hq_dev: ?[*]u8 = if (self.device.moe_gu_batch_q8_k != null) (self.device.driver.allocDevice(max_batch_hq_tok * hq_tok_bytes, 64) catch null) else null;
-        errdefer if (macro_hq_dev) |p| self.device.driver.freeMem(p);
-        const macro_tasks_dev: ?[*]u8 = if (macro_hq_dev != null) (self.device.driver.allocDevice(max_batch_tasks * @sizeOf(gpu.MoeTileTask), 64) catch null) else null;
-        errdefer if (macro_tasks_dev) |p| self.device.driver.freeMem(p);
-        const macro_tasks_host_raw: ?[*]u8 = if (macro_tasks_dev != null) (self.device.driver.allocHost(max_batch_tasks * @sizeOf(gpu.MoeTileTask), 64) catch null) else null;
-        errdefer if (macro_tasks_host_raw) |p| self.device.driver.freeMem(p);
-        const batch_moe_ready = (macro_hq_dev != null and macro_tasks_dev != null and macro_tasks_host_raw != null);
-
-        return .{
-            .cap = cap,
-            .host_ids_raw = host_ids_raw,
-            .host_w_raw = host_w_raw,
-            .macro_x_dev = macro_x_dev,
-            .macro_inj_dev = macro_inj_dev,
-            .gpu_macro_res = gpu_macro_res,
-            .macro_x_raw = macro_x_raw,
-            .macro_inj_raw = macro_inj_raw,
-            .macro_upd_raw = macro_upd_raw,
-            .macro_k_f16 = macro_k_f16,
-            .macro_v_f16 = macro_v_f16,
-            .macro_kv_ok = macro_kv_ok,
-            .macro_hq_dev = macro_hq_dev,
-            .macro_tasks_dev = macro_tasks_dev,
-            .macro_tasks_host_raw = macro_tasks_host_raw,
-            .batch_moe_ready = batch_moe_ready,
-        };
-    }
-
-    pub fn deinit(ms: *MacroScratch, self: *Engine) void {
-        if (ms.macro_tasks_host_raw) |p| self.device.driver.freeMem(p);
-        if (ms.macro_tasks_dev) |p| self.device.driver.freeMem(p);
-        if (ms.macro_hq_dev) |p| self.device.driver.freeMem(p);
-        if (ms.macro_v_f16) |p| self.device.driver.freeMem(p);
-        if (ms.macro_k_f16) |p| self.device.driver.freeMem(p);
-        if (ms.macro_upd_raw) |p| self.device.driver.freeMem(p);
-        if (ms.macro_inj_raw) |p| self.device.driver.freeMem(p);
-        if (ms.macro_x_raw) |p| self.device.driver.freeMem(p);
-        if (ms.macro_inj_dev) |p| self.device.driver.freeMem(p);
-        if (ms.macro_x_dev) |p| self.device.driver.freeMem(p);
-        self.device.driver.freeMem(ms.host_w_raw);
-        self.device.driver.freeMem(ms.host_ids_raw);
-    }
-};
-
-pub fn forwardPrefillMacro(self: *Engine, tokens: []const u32, want_logits: bool) !void {
-    var ms = try MacroScratch.init(self, tokens.len);
-    defer ms.deinit(self);
-    return forwardPrefillMacroWithScratch(self, tokens, want_logits, &ms);
-}
-
-pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_logits: bool, ms: *const MacroScratch) !void {
+fn prefillMacroLocal(self: *Engine, tokens: []const u32, want_logits: bool, x_in: ?[]const f32, x_out: ?[]f32) !void {
     const m = tokens.len;
-    if (m == 0 or m > g.macro_prefill_max or m > ms.cap) return error.InvalidSettings;
+    if (m == 0 or m > g.macro_prefill_max) return error.InvalidSettings;
     const pos0 = self.tokens.items.len;
     if (pos0 + m > self.context or pos0 + m > self.qsa_rows) return error.ContextFull;
     try self.tokens.ensureUnusedCapacity(self.alloc, m);
@@ -718,26 +679,48 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
     const act_tok_bytes: usize = (hidden / 32) * 40;
     const route_count = m * (g.routed + 1);
 
-    const host_ids_raw = ms.host_ids_raw;
-    const host_w_raw = ms.host_w_raw;
-    const macro_x_dev = ms.macro_x_dev;
-    const macro_inj_dev = ms.macro_inj_dev;
-    const gpu_macro_res = ms.gpu_macro_res;
-    const macro_x_raw = ms.macro_x_raw;
-    const macro_inj_raw = ms.macro_inj_raw;
-    const macro_upd_raw = ms.macro_upd_raw;
-    const macro_k_f16 = ms.macro_k_f16;
-    const macro_v_f16 = ms.macro_v_f16;
-    const macro_kv_ok = ms.macro_kv_ok;
-    const macro_hq_dev = ms.macro_hq_dev;
-    const macro_tasks_dev = ms.macro_tasks_dev;
-    const macro_tasks_host_raw = ms.macro_tasks_host_raw;
-    const batch_moe_ready = ms.batch_moe_ready;
-    const max_batch_hq_tok: usize = 16384;
-    const max_batch_tasks: usize = 4096;
+    const macro_x_raw = try self.device.driver.allocHost(m * residual * f32_bytes, 64);
+    defer self.device.driver.freeMem(macro_x_raw);
+    const macro_inj_raw = try self.device.driver.allocHost(m * g.streams * f32_bytes, 64);
+    defer self.device.driver.freeMem(macro_inj_raw);
+    const macro_upd_raw = try self.device.driver.allocHost(m * hidden * f32_bytes, 64);
+    defer self.device.driver.freeMem(macro_upd_raw);
+    const host_ids_raw = try self.device.driver.allocHost(route_count * @sizeOf(i32), 64);
+    defer self.device.driver.freeMem(host_ids_raw);
+    const host_w_raw = try self.device.driver.allocHost(route_count * f32_bytes, 64);
+    defer self.device.driver.freeMem(host_w_raw);
 
+    const macro_x: []f32 = @as([*]f32, @ptrCast(@alignCast(macro_x_raw)))[0 .. m * residual];
+    const macro_inj: []f32 = @as([*]f32, @ptrCast(@alignCast(macro_inj_raw)))[0 .. m * g.streams];
+    const macro_upd_host: []f32 = @as([*]f32, @ptrCast(@alignCast(macro_upd_raw)))[0 .. m * hidden];
     const host_ids: []i32 = @as([*]i32, @ptrCast(@alignCast(host_ids_raw)))[0..route_count];
     const host_w: []f32 = @as([*]f32, @ptrCast(@alignCast(host_w_raw)))[0..route_count];
+
+    const macro_x_dev: ?[*]u8 = self.device.driver.allocDevice(m * residual * f32_bytes, 64) catch null;
+    defer if (macro_x_dev) |p| self.device.driver.freeMem(p);
+    const macro_inj_dev: ?[*]u8 = if (macro_x_dev != null) (self.device.driver.allocDevice(m * g.streams * f32_bytes, 64) catch null) else null;
+    defer if (macro_inj_dev) |p| self.device.driver.freeMem(p);
+    const gpu_macro_res = (macro_x_dev != null and macro_inj_dev != null);
+
+    // Shared temporary FP16 K/V buffer across all QSA layers (8 MiB @ 4096 tok) -> 100% FP16 XMX FlashAttention + 1x Viterbi seal per layer!
+    const macro_kv_bytes = g.kv_heads * m * g.head_dim * @sizeOf(u16);
+    const macro_k_f16: ?[*]u8 = self.device.driver.allocDevice(macro_kv_bytes, 64) catch null;
+    defer if (macro_k_f16) |p| self.device.driver.freeMem(p);
+    const macro_v_f16: ?[*]u8 = if (macro_k_f16 != null) (self.device.driver.allocDevice(macro_kv_bytes, 64) catch null) else null;
+    defer if (macro_v_f16) |p| self.device.driver.freeMem(p);
+    const macro_kv_ok = (macro_k_f16 != null and macro_v_f16 != null);
+
+    // Batched fused-Q8 MoE scratch (10 MiB Hq + 64 KiB task list) -> 516 serial launches -> 18 launches/layer!
+    const max_batch_hq_tok: usize = 16384;
+    const max_batch_tasks: usize = 4096;
+    const hq_tok_bytes: usize = (g.feed_forward / 32) * 40;
+    const macro_hq_dev: ?[*]u8 = if (self.device.moe_gu_batch_q8_k != null) (self.device.driver.allocDevice(max_batch_hq_tok * hq_tok_bytes, 64) catch null) else null;
+    defer if (macro_hq_dev) |p| self.device.driver.freeMem(p);
+    const macro_tasks_dev: ?[*]u8 = if (macro_hq_dev != null) (self.device.driver.allocDevice(max_batch_tasks * @sizeOf(gpu.MoeTileTask), 64) catch null) else null;
+    defer if (macro_tasks_dev) |p| self.device.driver.freeMem(p);
+    const macro_tasks_host_raw: ?[*]u8 = if (macro_tasks_dev != null) (self.device.driver.allocHost(max_batch_tasks * @sizeOf(gpu.MoeTileTask), 64) catch null) else null;
+    defer if (macro_tasks_host_raw) |p| self.device.driver.freeMem(p);
+    const batch_moe_ready = (macro_hq_dev != null and macro_tasks_dev != null and macro_tasks_host_raw != null);
 
     const host_plef: [*]f32 = @ptrCast(@alignCast(b.host_ple.?));
     const host_descs: [*]gpu.Expert = @ptrCast(@alignCast(b.host_desc.?));
@@ -757,44 +740,22 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
     const t_emb = self.embedding;
     const raw_emb = self.embedding_data;
     const emb_row = t_emb.ggml_type.rowBytes(hidden);
+    if (x_in) |xs| @memcpy(macro_x, xs[0 .. m * residual]) else for (tokens, 0..) |tok_id, ti| {
+        if (tok_id >= g.vocab) return error.InvalidToken;
+        const dst = macro_x[ti * residual ..][0..residual];
+        if (self.vision_embeds) |ve| if (self.image_pad_id == tok_id and (self.vision_cursor + 1) * hidden <= ve.len) {
+            @memcpy(dst[0..hidden], ve[self.vision_cursor * hidden ..][0..hidden]);
+            self.vision_cursor += 1;
+        } else {
+            quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
+        } else {
+            quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
+        }
+        for (1..g.streams) |s| @memcpy(dst[s * hidden ..][0..hidden], dst[0..hidden]);
+    }
+
     if (gpu_macro_res) {
-        // Stream initial embeddings into VRAM in prefill_chunk slices using pre-allocated b.host_x (0 extra Host USM!).
-        const stage_x: []f32 = @as([*]f32, @ptrCast(@alignCast(b.host_x.?)))[0 .. g.prefill_chunk * residual];
-        var e_off: usize = 0;
-        while (e_off < m) {
-            const em: usize = @min(g.prefill_chunk, m - e_off);
-            for (0..em) |ti| {
-                const tok_id = tokens[e_off + ti];
-                if (tok_id >= g.vocab) return error.InvalidToken;
-                const dst = stage_x[ti * residual ..][0..residual];
-                if (self.vision_embeds) |ve| if (self.image_pad_id == tok_id and (self.vision_cursor + 1) * hidden <= ve.len) {
-                    @memcpy(dst[0..hidden], ve[self.vision_cursor * hidden ..][0..hidden]);
-                    self.vision_cursor += 1;
-                } else {
-                    quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
-                } else {
-                    quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
-                }
-                for (1..g.streams) |s| @memcpy(dst[s * hidden ..][0..hidden], dst[0..hidden]);
-            }
-            try self.device.driver.copySync(macro_x_dev.? + e_off * residual * f32_bytes, b.host_x.?, em * residual * f32_bytes);
-            e_off += em;
-        }
-    } else {
-        const macro_x: []f32 = @as([*]f32, @ptrCast(@alignCast(macro_x_raw.?)))[0 .. m * residual];
-        for (tokens, 0..) |tok_id, ti| {
-            if (tok_id >= g.vocab) return error.InvalidToken;
-            const dst = macro_x[ti * residual ..][0..residual];
-            if (self.vision_embeds) |ve| if (self.image_pad_id == tok_id and (self.vision_cursor + 1) * hidden <= ve.len) {
-                @memcpy(dst[0..hidden], ve[self.vision_cursor * hidden ..][0..hidden]);
-                self.vision_cursor += 1;
-            } else {
-                quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
-            } else {
-                quant.dequantRowScalar(t_emb.ggml_type, raw_emb[tok_id * emb_row ..][0..emb_row], dst[0..hidden]);
-            }
-            for (1..g.streams) |s| @memcpy(dst[s * hidden ..][0..hidden], dst[0..hidden]);
-        }
+        try self.device.driver.copyQueued(macro_x_dev.?, macro_x_raw, m * residual * f32_bytes);
     }
 
     var counts: [g.experts + 1]u16 = undefined;
@@ -808,8 +769,8 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
     var sum_gdn_ns: i128 = 0;
     var sum_qsa_ns: i128 = 0;
 
-    for (0..g.layers) |l| {
-        if (l > 0 and self.isCancelled()) {
+    for (self.layer_lo..self.layer_hi) |l| {
+        if (l > self.layer_lo and self.isCancelled()) {
             try self.device.driver.syncImm();
             return error.ClientDisconnected;
         }
@@ -839,7 +800,7 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
             const bx: [*]u8 = if (gpu_macro_res) macro_x_dev.? + s_off * residual * f32_bytes else b.x;
             const binj: [*]u8 = if (gpu_macro_res) macro_inj_dev.? + s_off * g.streams * f32_bytes else b.inject;
             if (!gpu_macro_res) {
-                try self.device.driver.copyQueued(b.x, macro_x_raw.? + s_off * residual * f32_bytes, sm * residual * f32_bytes);
+                try self.device.driver.copyQueued(b.x, macro_x_raw + s_off * residual * f32_bytes, sm * residual * f32_bytes);
             }
             if (diag_l) {
                 try self.device.driver.syncImm();
@@ -950,8 +911,8 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
 
             const sub_rc = sm * (g.routed + 1);
             if (!gpu_macro_res) {
-                try self.device.driver.copyQueued(macro_x_raw.? + s_off * residual * f32_bytes, b.x, sm * residual * f32_bytes);
-                try self.device.driver.copyQueued(macro_inj_raw.? + s_off * g.streams * f32_bytes, b.inject, sm * g.streams * f32_bytes);
+                try self.device.driver.copyQueued(macro_x_raw + s_off * residual * f32_bytes, b.x, sm * residual * f32_bytes);
+                try self.device.driver.copyQueued(macro_inj_raw + s_off * g.streams * f32_bytes, b.inject, sm * g.streams * f32_bytes);
             }
             try self.device.driver.copyQueued(host_ids_raw + s_off * (g.routed + 1) * @sizeOf(i32), b.sel_ids, sub_rc * @sizeOf(i32));
             try self.device.driver.copyQueued(host_w_raw + s_off * (g.routed + 1) * f32_bytes, b.sel_w, sub_rc * f32_bytes);
@@ -1466,11 +1427,8 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
             try self.device.hcScatterBatched(macro_x_dev.?, b.macro_update, macro_inj_dev.?, m);
             try self.device.driver.syncImm();
         } else {
-            try self.device.driver.copySync(macro_upd_raw.?, b.macro_update, m * hidden * f32_bytes);
-            const mx_ptr: [*]f32 = @ptrCast(@alignCast(macro_x_raw.?));
-            const mu_ptr: [*]f32 = @ptrCast(@alignCast(macro_upd_raw.?));
-            const mi_ptr: [*]f32 = @ptrCast(@alignCast(macro_inj_raw.?));
-            self.cpu_pool.parallelHcScatter(mx_ptr, mu_ptr, mi_ptr, m);
+            try self.device.driver.copySync(macro_upd_raw, b.macro_update, m * hidden * f32_bytes);
+            self.cpu_pool.parallelHcScatter(macro_x.ptr, macro_upd_host.ptr, macro_inj.ptr, m);
         }
         // Complete swaps1 (tail bursts) now that syncImm guarantees all D2H & H2D are finished!
         if (n_sw1 > 0) {
@@ -1489,7 +1447,7 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
         }
         sum_c_ns += Io.Clock.awake.now(self.io).nanoseconds - tc0.nanoseconds;
 
-        if ((l + 1) % 10 == 0 or l + 1 == g.layers) {
+        if ((l + 1) % 10 == 0 or l + 1 == self.layer_hi) {
             const dt_s = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t_macro0.nanoseconds)) / 1e9;
             const eff_tok = @as(f64, @floatFromInt(m)) * @as(f64, @floatFromInt(l + 1)) / @as(f64, @floatFromInt(g.layers));
             std.debug.print("[macro-prefill] layer {d}/{d} ({d:.1}s | ~{d:.0} tok/s) [A={d:.1}s (gdn={d:.1} qsa={d:.1}) B={d:.1}s C={d:.1}s]\n", .{
@@ -1504,12 +1462,14 @@ pub fn forwardPrefillMacroWithScratch(self: *Engine, tokens: []const u32, want_l
     }
 
         if (any_l1_swap) try self.syncSlotMap();
-    if (want_logits) {
+    if (x_out) |xo| {
+        if (gpu_macro_res) try self.device.driver.copySync(macro_x_raw, macro_x_dev.?, m * residual * f32_bytes) else try self.device.driver.syncImm();
+        @memcpy(xo[0 .. m * residual], macro_x);
+    } else if (want_logits) {
         if (gpu_macro_res) {
             try self.device.driver.copyQueued(self.dev.x, macro_x_dev.? + (m - 1) * residual * f32_bytes, residual * f32_bytes);
         } else {
-            const macro_x_last: []const f32 = @as([*]const f32, @ptrCast(@alignCast(macro_x_raw.?)))[(m - 1) * residual ..][0..residual];
-            try self.device.uploadBytes(self.dev.x, std.mem.sliceAsBytes(macro_x_last));
+            try self.device.uploadBytes(self.dev.x, std.mem.sliceAsBytes(macro_x[(m - 1) * residual ..][0..residual]));
         }
         try self.mixDevice(self.head, self.dev.x, self.dev.input, self.dev.inject);
         try self.device.quantAct(self.dev.input, hidden);

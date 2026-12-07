@@ -20,7 +20,7 @@ pub const mask_token_id: u32 = 248077;
 pub const selector_rank: usize = 256;
 pub const selector_top_k: usize = 16;
 pub const topk_chunks: usize = 64;
-pub const tap_layers = [5]usize{ 19, 23, 27, 31, 35 };
+pub const tap_layers = [5]usize{ 20, 24, 28, 32, 36 };
 
 pub fn tapIndex(layer: usize) ?usize {
     inline for (tap_layers, 0..) |tl, idx| {
@@ -93,6 +93,10 @@ pub const DFlash2 = struct {
     blk_topk_ids: [*]u8,
     blk_topk_vals: [*]u8,
 
+    host_emb_pin: [*]u8,
+    host_pred_h_pin: [*]u8,
+    host_topk_ids_pin: [*]u8,
+    host_topk_vals_pin: [*]u8,
     host_emb: []f32,
     host_pred_h: []f32,
     host_topk_ids: []u32,
@@ -162,6 +166,33 @@ pub const DFlash2 = struct {
             .memory = dev,
             .codec = @backingInt(gguf.GgmlType.q8_xe2),
             .stride = @intCast(row_q8),
+        };
+    }
+
+    fn uploadBf16AsQ4Xe2(self: *DFlash2, bf16_bytes: []const u8, rows: usize, cols: usize) !gpu.Matrix {
+        const expected = rows * cols * 2;
+        if (bf16_bytes.len != expected) return error.DflashShapeMismatch;
+        const row_q4 = cols / 32 * 18;
+        const total_q4 = rows * row_q4;
+        const q4_host = try self.alloc.alloc(u8, total_q4);
+        defer self.alloc.free(q4_host);
+        const f32_row = try self.alloc.alloc(f32, cols);
+        defer self.alloc.free(f32_row);
+
+        for (0..rows) |r| {
+            const roff = r * cols;
+            for (0..cols) |c| {
+                const bits = std.mem.readInt(u16, bf16_bytes[(roff + c) * 2 ..][0..2], .little);
+                f32_row[c] = bf16ToF32(bits);
+            }
+            quant.quantQ4Xe2Row(f32_row, q4_host[r * row_q4 ..][0..row_q4]);
+        }
+        const dev = try self.device.allocDevice(total_q4);
+        try self.device.uploadBytes(dev, q4_host);
+        return .{
+            .memory = dev,
+            .codec = @backingInt(gguf.GgmlType.q4_xe2),
+            .stride = @intCast(row_q4),
         };
     }
 
@@ -261,7 +292,7 @@ pub const DFlash2 = struct {
             const mc_proj = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p6)).data, 512, hidden);
 
             const p7 = std.fmt.bufPrint(&name_buf, "layers.{d}.self_attn.q_proj.weight", .{l}) catch unreachable;
-            const q_p = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p7)).data, hidden, hidden);
+            const q_p = try self.uploadBf16AsQ4Xe2((try getTensorSlice(root, payload, p7)).data, hidden, hidden);
 
             const p8 = std.fmt.bufPrint(&name_buf, "layers.{d}.self_attn.k_proj.weight", .{l}) catch unreachable;
             const k_p = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p8)).data, kv_dim, hidden);
@@ -270,7 +301,7 @@ pub const DFlash2 = struct {
             const v_p = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p9)).data, kv_dim, hidden);
 
             const p10 = std.fmt.bufPrint(&name_buf, "layers.{d}.self_attn.o_proj.weight", .{l}) catch unreachable;
-            const o_p = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p10)).data, hidden, hidden);
+            const o_p = try self.uploadBf16AsQ4Xe2((try getTensorSlice(root, payload, p10)).data, hidden, hidden);
 
             const p11 = std.fmt.bufPrint(&name_buf, "layers.{d}.self_attn.q_norm.weight", .{l}) catch unreachable;
             const q_n = try self.uploadBf16AsF32((try getTensorSlice(root, payload, p11)).data, head_dim);
@@ -279,13 +310,13 @@ pub const DFlash2 = struct {
             const k_n = try self.uploadBf16AsF32((try getTensorSlice(root, payload, p12)).data, head_dim);
 
             const p13 = std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.gate_proj.weight", .{l}) catch unreachable;
-            const g_p = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p13)).data, intermediate, hidden);
+            const g_p = try self.uploadBf16AsQ4Xe2((try getTensorSlice(root, payload, p13)).data, intermediate, hidden);
 
             const p14 = std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.up_proj.weight", .{l}) catch unreachable;
-            const u_p = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p14)).data, intermediate, hidden);
+            const u_p = try self.uploadBf16AsQ4Xe2((try getTensorSlice(root, payload, p14)).data, intermediate, hidden);
 
             const p15 = std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.down_proj.weight", .{l}) catch unreachable;
-            const d_p = try self.uploadBf16AsQ8Xe2((try getTensorSlice(root, payload, p15)).data, hidden, intermediate);
+            const d_p = try self.uploadBf16AsQ4Xe2((try getTensorSlice(root, payload, p15)).data, hidden, intermediate);
 
             const k_c = try device.allocDevice(kv_layer_bytes);
             const v_c = try device.allocDevice(kv_layer_bytes);
@@ -333,13 +364,17 @@ pub const DFlash2 = struct {
         self.blk_topk_ids = try device.allocDevice(num_draft * topk_chunks * selector_top_k * @sizeOf(u32));
         self.blk_topk_vals = try device.allocDevice(num_draft * topk_chunks * selector_top_k * f32b);
 
-        self.host_emb = try alloc.alloc(f32, block_size * hidden);
-        self.host_pred_h = try alloc.alloc(f32, num_draft * hidden);
-        self.host_topk_ids = try alloc.alloc(u32, num_draft * topk_chunks * selector_top_k);
-        self.host_topk_vals = try alloc.alloc(f32, num_draft * topk_chunks * selector_top_k);
+        self.host_emb_pin = try device.driver.allocHost(block_size * hidden * f32b, 64);
+        self.host_pred_h_pin = try device.driver.allocHost(num_draft * hidden * f32b, 64);
+        self.host_topk_ids_pin = try device.driver.allocHost(num_draft * topk_chunks * selector_top_k * @sizeOf(u32), 64);
+        self.host_topk_vals_pin = try device.driver.allocHost(num_draft * topk_chunks * selector_top_k * f32b, 64);
+        self.host_emb = @as([*]f32, @ptrCast(@alignCast(self.host_emb_pin)))[0 .. block_size * hidden];
+        self.host_pred_h = @as([*]f32, @ptrCast(@alignCast(self.host_pred_h_pin)))[0 .. num_draft * hidden];
+        self.host_topk_ids = @as([*]u32, @ptrCast(@alignCast(self.host_topk_ids_pin)))[0 .. num_draft * topk_chunks * selector_top_k];
+        self.host_topk_vals = @as([*]f32, @ptrCast(@alignCast(self.host_topk_vals_pin)))[0 .. num_draft * topk_chunks * selector_top_k];
 
         const dt = @as(f64, @floatFromInt(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) * 1e-9;
-        std.debug.print("[dflash2] loaded {s} (Q8_0_XE2 ~302 MiB VRAM + 256 MiB RAM codebooks) in {d:.2}s\n", .{ model_path, dt });
+        std.debug.print("[dflash2] loaded {s} (Q4_0_XE2 layers + Q8_0_XE2 fc/kv/conv ~182 MiB VRAM + 256 MiB RAM codebooks) in {d:.2}s\n", .{ model_path, dt });
         return self;
     }
 
@@ -348,10 +383,10 @@ pub const DFlash2 = struct {
         a.free(self.sel_hidden_proj);
         a.free(self.sel_pred_cb);
         a.free(self.sel_succ_cb);
-        a.free(self.host_emb);
-        a.free(self.host_pred_h);
-        a.free(self.host_topk_ids);
-        a.free(self.host_topk_vals);
+        self.device.driver.freeMem(self.host_emb_pin);
+        self.device.driver.freeMem(self.host_pred_h_pin);
+        self.device.driver.freeMem(self.host_topk_ids_pin);
+        self.device.driver.freeMem(self.host_topk_vals_pin);
         if (self.ckpt_kv) |p| a.free(p);
         a.destroy(self);
     }
@@ -420,6 +455,7 @@ pub const DFlash2 = struct {
         min_p: f32,
         presence_penalty: f32,
         seen_tok: ?[]const bool,
+        ban_mask: ?[]const bool,
         rng: *std.Random.DefaultPrng,
         out: *DraftOut,
     ) !void {
@@ -435,7 +471,7 @@ pub const DFlash2 = struct {
         for (1..bm) |b| {
             @memcpy(self.host_emb[b * hidden ..][0..hidden], &mask_emb);
         }
-        try dev.uploadDevice(self.blk_res, self.host_emb[0 .. bm * hidden]);
+        try dev.driver.copyQueued(self.blk_res, self.host_emb_pin, bm * hidden * f32b);
 
         for (&self.layers) |*lay| {
             try dev.dflashRmsNorm(self.blk_res, self.blk_res, lay.input_norm, self.blk_norm, hidden, bm, false);
@@ -474,9 +510,9 @@ pub const DFlash2 = struct {
         try dev.gemmBatched(target_lm_head, pred_norm, self.blk_act, nd, hidden, self.blk_logits, g.vocab);
         try dev.dflashTopk16Chunks(self.blk_logits, self.blk_topk_ids, self.blk_topk_vals, g.vocab, nd, topk_chunks);
 
-        try dev.readBytes(std.mem.sliceAsBytes(self.host_pred_h[0 .. nd * hidden]), pred_norm);
-        try dev.readBytes(std.mem.sliceAsBytes(self.host_topk_ids[0 .. nd * topk_chunks * selector_top_k]), self.blk_topk_ids);
-        try dev.readBytes(std.mem.sliceAsBytes(self.host_topk_vals[0 .. nd * topk_chunks * selector_top_k]), self.blk_topk_vals);
+        try dev.driver.copyQueued(self.host_pred_h_pin, pred_norm, nd * hidden * f32b);
+        try dev.driver.copyQueued(self.host_topk_ids_pin, self.blk_topk_ids, nd * topk_chunks * selector_top_k * @sizeOf(u32));
+        try dev.driver.copySync(self.host_topk_vals_pin, self.blk_topk_vals, nd * topk_chunks * selector_top_k * f32b);
 
         var unary: [num_draft][selector_top_k]f32 = undefined;
         for (0..nd) |e| {
@@ -489,6 +525,7 @@ pub const DFlash2 = struct {
                 const v = self.host_topk_vals[base + idx];
                 if (v > unary[e][selector_top_k - 1]) {
                     const id = self.host_topk_ids[base + idx];
+                    if (ban_mask != null and id < ban_mask.?.len and ban_mask.?[id]) continue;
                     var pos: usize = selector_top_k - 1;
                     while (pos > 0 and v > unary[e][pos - 1]) : (pos -= 1) {
                         unary[e][pos] = unary[e][pos - 1];

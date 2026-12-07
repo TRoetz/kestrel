@@ -41,6 +41,11 @@ pub const Pool = struct {
     pf_m: usize = 0,
     pf_thread_out: [][g.prefill_chunk * g.hidden]f32 = &.{},
 
+    verify_hq: [][8 * (g.feed_forward / 32)]quant.ActQ8_32Cpu = &.{},
+    verify_next_task: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    verify_chunks_per_exp: usize = 2,
+    verify_out: []f32 = &.{},
+
     cp_srcs: [16][*]const u8 = undefined,
     cp_dst: [*]u8 = undefined,
     cp_stride: usize = 0,
@@ -62,6 +67,8 @@ pub const Pool = struct {
         self.n_workers = if (total > 1) total - 1 else 0;
         self.pf_thread_out = try alloc.alloc([g.prefill_chunk * g.hidden]f32, self.n_workers + 1);
         errdefer alloc.free(self.pf_thread_out);
+        self.verify_hq = try alloc.alloc([8 * (g.feed_forward / 32)]quant.ActQ8_32Cpu, 64);
+        errdefer alloc.free(self.verify_hq);
         for (0..self.n_workers) |i| {
             self.threads[i] = try std.Thread.spawn(.{}, workerMain, .{ self, i + 1 });
         }
@@ -73,6 +80,7 @@ pub const Pool = struct {
         _ = self.gen.fetchAdd(1, .acq_rel);
         for (self.threads[0..self.n_workers]) |*t| t.join();
         if (self.pf_thread_out.len > 0) alloc.free(self.pf_thread_out);
+        if (self.verify_hq.len > 0) alloc.free(self.verify_hq);
         alloc.destroy(self);
     }
 
@@ -284,6 +292,134 @@ pub const Pool = struct {
                     }
                 }
             }
+        } else if (self.phase == 6) {
+            // Balanced 4-row AVX2+F16C Gate+Up+SiLU+Quant for speculative verify (m <= 8)
+            const nb_h = g.hidden / 32;
+            const nb_f = g.feed_forward / 32;
+            const cpe = self.verify_chunks_per_exp;
+            const total_tasks = self.pf_misses.len * cpe;
+            const blk_per_chunk = nb_f / cpe;
+            var local_xq: [8 * (g.hidden / 32)]quant.ActQ8_32Cpu = undefined;
+            var h_chunk: [8][g.feed_forward]f32 = undefined;
+            var gv4: [4][8]f32 = undefined;
+            var uv4: [4][8]f32 = undefined;
+            var gv: [12]f32 = undefined;
+            var uv: [12]f32 = undefined;
+
+            while (true) {
+                const task = self.verify_next_task.fetchAdd(1, .monotonic);
+                if (task >= total_tasks) break;
+                const mi = task / cpe;
+                const ci = task % cpe;
+                const pm = self.pf_misses[mi];
+                const nt = pm.tok_ids.len;
+                const b0 = ci * blk_per_chunk;
+                const b1 = if (ci + 1 == cpe) nb_f else b0 + blk_per_chunk;
+                const r0 = b0 * 32;
+                const r1 = b1 * 32;
+
+                for (0..nt) |ti| {
+                    const tok: usize = @intCast(pm.tok_ids[ti]);
+                    @memcpy(local_xq[ti * nb_h ..][0..nb_h], self.pf_xq[tok * nb_h ..][0..nb_h]);
+                }
+                const gate_raw = pm.layout.matrix(pm.slot_bytes, 0);
+                const up_raw = pm.layout.matrix(pm.slot_bytes, 1);
+                const g_rb: usize = @intCast(pm.layout.codec[0].rowBytes(g.hidden));
+                const u_rb: usize = @intCast(pm.layout.codec[1].rowBytes(g.hidden));
+
+                if (pm.layout.codec[0] == .q4_xe2 and pm.layout.codec[1] == .q4_xe2) {
+                    var r = r0;
+                    while (r + 3 < r1) : (r += 4) {
+                        quant.dot4RowsQ4Xe2BatchAvx2(
+                            gate_raw[r * g_rb ..][0..g_rb],
+                            gate_raw[(r + 1) * g_rb ..][0..g_rb],
+                            gate_raw[(r + 2) * g_rb ..][0..g_rb],
+                            gate_raw[(r + 3) * g_rb ..][0..g_rb],
+                            &local_xq,
+                            nb_h,
+                            nt,
+                            &gv4,
+                        );
+                        quant.dot4RowsQ4Xe2BatchAvx2(
+                            up_raw[r * u_rb ..][0..u_rb],
+                            up_raw[(r + 1) * u_rb ..][0..u_rb],
+                            up_raw[(r + 2) * u_rb ..][0..u_rb],
+                            up_raw[(r + 3) * u_rb ..][0..u_rb],
+                            &local_xq,
+                            nb_h,
+                            nt,
+                            &uv4,
+                        );
+                        for (0..nt) |ti| {
+                            h_chunk[ti][r + 0] = ops.silu(gv4[0][ti]) * uv4[0][ti];
+                            h_chunk[ti][r + 1] = ops.silu(gv4[1][ti]) * uv4[1][ti];
+                            h_chunk[ti][r + 2] = ops.silu(gv4[2][ti]) * uv4[2][ti];
+                            h_chunk[ti][r + 3] = ops.silu(gv4[3][ti]) * uv4[3][ti];
+                        }
+                    }
+                } else {
+                    for (r0..r1) |r| {
+                        quant.dotRowQ8BatchAvx2(pm.layout.codec[0], gate_raw[r * g_rb ..][0..g_rb], &local_xq, nb_h, nt, &gv);
+                        quant.dotRowQ8BatchAvx2(pm.layout.codec[1], up_raw[r * u_rb ..][0..u_rb], &local_xq, nb_h, nt, &uv);
+                        for (0..nt) |ti| h_chunk[ti][r] = ops.silu(gv[ti]) * uv[ti];
+                    }
+                }
+                for (0..nt) |ti| {
+                    quant.quantizeX_Q8_32_cpu(h_chunk[ti][r0..r1], self.verify_hq[mi][ti * nb_f + b0 ..][0 .. b1 - b0]);
+                }
+            }
+        } else if (self.phase == 7) {
+            // Disjoint output-row 4-row AVX2+F16C Down projection directly into verify_out (0 reduction copy!)
+            const nb_f = g.feed_forward / 32;
+            const rows_per = ((g.hidden / 4) + total_threads - 1) / total_threads * 4;
+            const r0 = @min(g.hidden, tid * rows_per);
+            const r1 = @min(g.hidden, r0 + rows_per);
+            if (r0 >= r1) return;
+
+            for (0..self.pf_m) |tok| {
+                @memset(self.verify_out[tok * g.hidden + r0 .. tok * g.hidden + r1], 0.0);
+            }
+            var dv4: [4][8]f32 = undefined;
+            var dv: [12]f32 = undefined;
+            for (0..self.pf_misses.len) |mi| {
+                const pm = self.pf_misses[mi];
+                const nt = pm.tok_ids.len;
+                const dn_raw = pm.layout.matrix(pm.slot_bytes, 2);
+                const d_rb: usize = @intCast(pm.layout.codec[2].rowBytes(g.feed_forward));
+                const hq_slice = self.verify_hq[mi][0 .. nt * nb_f];
+                if (pm.layout.codec[2] == .q4_xe2) {
+                    var r = r0;
+                    while (r + 3 < r1) : (r += 4) {
+                        quant.dot4RowsQ4Xe2BatchAvx2(
+                            dn_raw[r * d_rb ..][0..d_rb],
+                            dn_raw[(r + 1) * d_rb ..][0..d_rb],
+                            dn_raw[(r + 2) * d_rb ..][0..d_rb],
+                            dn_raw[(r + 3) * d_rb ..][0..d_rb],
+                            hq_slice,
+                            nb_f,
+                            nt,
+                            &dv4,
+                        );
+                        for (0..nt) |ti| {
+                            const tok: usize = @intCast(pm.tok_ids[ti]);
+                            const w = pm.tok_w[ti];
+                            const dst_row = self.verify_out[tok * g.hidden ..];
+                            dst_row[r + 0] += dv4[0][ti] * w;
+                            dst_row[r + 1] += dv4[1][ti] * w;
+                            dst_row[r + 2] += dv4[2][ti] * w;
+                            dst_row[r + 3] += dv4[3][ti] * w;
+                        }
+                    }
+                } else {
+                    for (r0..r1) |r| {
+                        quant.dotRowQ8BatchAvx2(pm.layout.codec[2], dn_raw[r * d_rb ..][0..d_rb], hq_slice, nb_f, nt, &dv);
+                        for (0..nt) |ti| {
+                            const tok: usize = @intCast(pm.tok_ids[ti]);
+                            self.verify_out[tok * g.hidden + r] += dv[ti] * pm.tok_w[ti];
+                        }
+                    }
+                }
+            }
         } else {
 
             const out_buf = self.pf_thread_out[tid][0 .. self.pf_m * g.hidden];
@@ -418,6 +554,18 @@ pub const Pool = struct {
         self.cp_stride = stride;
         self.cp_count = srcs.len;
         self.dispatch(3);
+    }
+
+    pub fn runVerifyMisses(self: *Pool, xq_all: []const quant.ActQ8_32Cpu, m: usize, misses: []const PrefillMiss, dst: []f32) void {
+        std.debug.assert(m <= 8 and misses.len <= 64);
+        self.pf_misses = misses;
+        self.pf_xq = xq_all;
+        self.pf_m = m;
+        self.verify_out = dst;
+        self.verify_chunks_per_exp = if (misses.len <= 4) 4 else 2;
+        self.verify_next_task.store(0, .release);
+        self.dispatch(6);
+        self.dispatch(7);
     }
 
     pub fn runPrefillMisses(self: *Pool, x_batch: []const f32, m: usize, misses: []const PrefillMiss, xq_scratch: []quant.ActQ8_32Cpu, dst: []f32) void {

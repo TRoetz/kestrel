@@ -240,6 +240,88 @@ pub inline fn dot4RowsQ4Xe2Avx2(
     };
 }
 
+/// 4-row unrolled AVX2+F16C Q4_0_XE2 batched dot product for nt in 1..8 tokens:
+/// unpacks each 4x32 weight block ONCE and dots against all `nt` quantized tokens.
+pub inline fn dot4RowsQ4Xe2BatchAvx2(
+    row0: []const u8,
+    row1: []const u8,
+    row2: []const u8,
+    row3: []const u8,
+    xq: []const ActQ8_32Cpu,
+    nb32: usize,
+    nt: usize,
+    out: *[4][8]f32,
+) void {
+    if (nt == 1) {
+        const v = dot4RowsQ4Xe2Avx2(row0, row1, row2, row3, xq, nb32);
+        out[0][0] = v[0];
+        out[1][0] = v[1];
+        out[2][0] = v[2];
+        out[3][0] = v[3];
+        return;
+    }
+    const U8x16 = @Vector(16, u8);
+    const lo_mask16: U8x16 = @splat(0x0F);
+    const sh4_16: @Vector(16, u3) = @splat(4);
+    const shuf_mask = [32]i32{
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15, -16,
+    };
+    const qs0 = row0[0 .. nb32 * 16];
+    const sc0 = row0[nb32 * 16 ..];
+    const qs1 = row1[0 .. nb32 * 16];
+    const sc1 = row1[nb32 * 16 ..];
+    const qs2 = row2[0 .. nb32 * 16];
+    const sc2 = row2[nb32 * 16 ..];
+    const qs3 = row3[0 .. nb32 * 16];
+    const sc3 = row3[nb32 * 16 ..];
+
+    var acc: [4][8]F32x8 = @splat(@splat(@as(F32x8, @splat(0.0))));
+    var bias: [4][8]f32 = @splat(@splat(0.0));
+
+    for (0..nb32) |b| {
+        const r0: U8x16 = qs0[b * 16 ..][0..16].*;
+        const r1: U8x16 = qs1[b * 16 ..][0..16].*;
+        const r2: U8x16 = qs2[b * 16 ..][0..16].*;
+        const r3: U8x16 = qs3[b * 16 ..][0..16].*;
+
+        const uv0: U8x32 = @shuffle(u8, r0 & lo_mask16, r0 >> sh4_16, shuf_mask);
+        const uv1: U8x32 = @shuffle(u8, r1 & lo_mask16, r1 >> sh4_16, shuf_mask);
+        const uv2: U8x32 = @shuffle(u8, r2 & lo_mask16, r2 >> sh4_16, shuf_mask);
+        const uv3: U8x32 = @shuffle(u8, r3 & lo_mask16, r3 >> sh4_16, shuf_mask);
+
+        const d0 = fp16ToF32(std.mem.readInt(u16, sc0[b * 2 ..][0..2], .little));
+        const d1 = fp16ToF32(std.mem.readInt(u16, sc1[b * 2 ..][0..2], .little));
+        const d2 = fp16ToF32(std.mem.readInt(u16, sc2[b * 2 ..][0..2], .little));
+        const d3 = fp16ToF32(std.mem.readInt(u16, sc3[b * 2 ..][0..2], .little));
+
+        for (0..nt) |ti| {
+            const xp = &xq[ti * nb32 + b];
+            const xq_v: I8x32 = xp.q;
+            const xd = xp.d;
+            const xs = xp.s;
+            const f0: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv0, xq_v));
+            const f1: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv1, xq_v));
+            const f2: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv2, xq_v));
+            const f3: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv3, xq_v));
+            acc[0][ti] = @mulAdd(F32x8, @splat(d0 * xd), f0, acc[0][ti]);
+            acc[1][ti] = @mulAdd(F32x8, @splat(d1 * xd), f1, acc[1][ti]);
+            acc[2][ti] = @mulAdd(F32x8, @splat(d2 * xd), f2, acc[2][ti]);
+            acc[3][ti] = @mulAdd(F32x8, @splat(d3 * xd), f3, acc[3][ti]);
+            bias[0][ti] = @mulAdd(f32, d0, xs, bias[0][ti]);
+            bias[1][ti] = @mulAdd(f32, d1, xs, bias[1][ti]);
+            bias[2][ti] = @mulAdd(f32, d2, xs, bias[2][ti]);
+            bias[3][ti] = @mulAdd(f32, d3, xs, bias[3][ti]);
+        }
+    }
+    for (0..nt) |ti| {
+        out[0][ti] = @reduce(.Add, acc[0][ti]) - 8.0 * bias[0][ti];
+        out[1][ti] = @reduce(.Add, acc[1][ti]) - 8.0 * bias[1][ti];
+        out[2][ti] = @reduce(.Add, acc[2][ti]) - 8.0 * bias[2][ti];
+        out[3][ti] = @reduce(.Add, acc[3][ti]) - 8.0 * bias[3][ti];
+    }
+}
+
 pub inline fn dotU8S8x32Avx2(u: U8x32, s: I8x32) i32 {
     if (comptime HAS_AVX2) {
         const ones: I16x16 = @splat(1);

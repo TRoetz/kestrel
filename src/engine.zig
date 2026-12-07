@@ -15,6 +15,7 @@ pub const sealkv = @import("sealkv.zig");
 const cpu_moe = @import("cpu_moe.zig");
 const vision_mod = @import("vision.zig");
 pub const dflash_mod = @import("dflash.zig");
+pub const lora_mod = @import("lora.zig");
 const direct_io = @import("direct_io.zig");
 const profiler = @import("profiler.zig");
 const context_pool = @import("context_pool.zig");
@@ -184,14 +185,33 @@ const TensorSource = struct {
         const file_off = self.model.file.tensorFileOffset(t);
         const stg = self.model.load_stage.?;
         const chunk_cap: usize = 32 * 1024 * 1024;
-        var off: usize = 0;
-        while (off < total_bytes) {
-            const n = @min(chunk_cap, total_bytes - off);
-            try self.model.direct_file.readAt(file_off + off, stg[0..n]);
-            try self.model.device.driver.copySync(device + off, stg, n);
-            off += n;
+        const rb: usize = @intCast(t.ggml_type.rowBytes(cols));
+        const has_lora = if (self.model.active_loras) |ls| ls.hasTarget(t.name) else false;
+        if (has_lora) {
+            const ls = self.model.active_loras.?;
+            const rows_per_chunk = @max(@as(usize, 1), chunk_cap / rb);
+            var row_off: usize = 0;
+            var applied_here: usize = 0;
+            while (row_off < rows) {
+                const take_rows = @min(rows_per_chunk, rows - row_off);
+                const byte_off = row_off * rb;
+                const n = take_rows * rb;
+                try self.model.direct_file.readAt(file_off + byte_off, stg[0..n]);
+                applied_here = try lora_mod.applyRowRangeToBuffer(ls.matrices, t.name, t.ggml_type, cols, rows, row_off, take_rows, stg[0..n]);
+                try self.model.device.driver.copySync(device + byte_off, stg, n);
+                row_off += take_rows;
+            }
+            ls.applied_count += applied_here;
+        } else {
+            var off: usize = 0;
+            while (off < total_bytes) {
+                const n = @min(chunk_cap, total_bytes - off);
+                try self.model.direct_file.readAt(file_off + off, stg[0..n]);
+                try self.model.device.driver.copySync(device + off, stg, n);
+                off += n;
+            }
         }
-        return .{ .memory = device, .codec = @backingInt(t.ggml_type), .stride = @intCast(t.ggml_type.rowBytes(cols)) };
+        return .{ .memory = device, .codec = @backingInt(t.ggml_type), .stride = @intCast(rb) };
     }
 
     fn values(self: TensorSource, stem: []const u8, elements: usize) ![]const f32 {
@@ -295,6 +315,7 @@ pub const SamplingOverrides = struct {
     top_k: ?usize = null,
     min_p: ?f32 = null,
     presence_penalty: ?f32 = null,
+    cjk_guard: ?tok.CjkGuard = null,
 };
 
 pub const VramPlan = struct {
@@ -427,6 +448,8 @@ pub const Engine = struct {
     req_vision_hash: u64 = 0,
 
     dflash: ?*dflash_mod.DFlash2 = null,
+    active_loras: ?*lora_mod.LoraSet = null,
+    lora_label: []const u8 = "",
     dflash_aux_dev: ?[*]u8 = null,
     dflash_tap_start: usize = std.math.maxInt(usize),
     dflash_k: usize = 4,
@@ -443,6 +466,13 @@ pub const Engine = struct {
     verify_qsa_stage_v: ?[*]u8 = null,
     verify_logits_dev: ?[*]u8 = null,
     verify_logits_host: ?[]f32 = null,
+    verify_topk_ids_dev: ?[*]u8 = null,
+    verify_topk_vals_dev: ?[*]u8 = null,
+    verify_topk_ids_pin: ?[*]u8 = null,
+    verify_topk_vals_pin: ?[*]u8 = null,
+    verify_tasks_dev: ?[*]u8 = null,
+    verify_tasks_pin: ?[*]u8 = null,
+    verify_act_pin: ?[*]u8 = null,
 
     in_side_req: bool = false,
     cancel_cb: ?CancelFn = null,
@@ -466,7 +496,7 @@ pub const Engine = struct {
     batched_decode: bool = false,
     pending_cpu_out_layer: ?usize = null,
 
-    kv_mode: sealkv.Mode = .k4v2,
+    kv_mode: sealkv.Mode = .k4v4,
     kv_layout: sealkv.LayerLayout = undefined,
     qsa_kv: [g.qsa_layers]QsaKvDev = undefined,
     qsa_rows: usize = 0,
@@ -485,10 +515,14 @@ pub const Engine = struct {
     } = undefined,
 
     pub fn init(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context: usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb: usize, vram_cap_mb: usize, reserve_dflash_mb: usize) !*Engine {
-        return initEx(io, alloc, path, ple_path, context, cache_slots, pin, usm, l2_ram_gb, vram_cap_mb, reserve_dflash_mb, null, .k4v2);
+        return initEx(io, alloc, path, ple_path, context, cache_slots, pin, usm, l2_ram_gb, vram_cap_mb, reserve_dflash_mb, null, .k4v4);
     }
 
     pub fn initEx(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode: sealkv.Mode) !*Engine {
+        return initExLora(io, alloc, path, ple_path, context_opt, cache_slots, pin, usm, l2_ram_gb_opt, vram_cap_mb, reserve_dflash_mb, gpu_index, kv_mode, &.{});
+    }
+
+    pub fn initExLora(io: Io, alloc: Allocator, path: []const u8, ple_path: []const u8, context_opt: ?usize, cache_slots: usize, pin: bool, usm: bool, l2_ram_gb_opt: ?usize, vram_cap_mb: usize, reserve_dflash_mb: usize, gpu_index: ?usize, kv_mode: sealkv.Mode, lora_specs: []const []const u8) !*Engine {
         if (cache_slots < g.layers * g.routed or cache_slots > max_cache_slots)
             return error.InvalidSettings;
         try quant.requireAvx2();
@@ -509,7 +543,7 @@ pub const Engine = struct {
         var gpu_device = try gpu.Gpu.initDevice(alloc, 0, gpu_index);
         errdefer gpu_device.deinit();
         const is_10gb_class = gpu_device.driver.vram_total_bytes >= 4 * 1024 * 1024 * 1024 and gpu_device.driver.vram_total_bytes < 11 * 1024 * 1024 * 1024;
-        const context: usize = context_opt orelse if (is_10gb_class and kv_mode != .k2v2) 131072 else 262144;
+        const context: usize = context_opt orelse if (is_10gb_class and kv_mode != .k2v2) 131072 else 196608;
         const l2_ram_gb: usize = l2_ram_gb_opt orelse if (is_10gb_class) 16 else 14;
         if (context == 0 or context > g.context_limit) return error.InvalidSettings;
         if (is_10gb_class and (context_opt == null or l2_ram_gb_opt == null)) {
@@ -557,7 +591,27 @@ pub const Engine = struct {
             gpu_device = self.device;
             self.arena.deinit();
         }
+        var lora_set: ?lora_mod.LoraSet = null;
+        var lora_t0 = Io.Clock.awake.now(io);
+        if (lora_specs.len > 0) {
+            lora_t0 = Io.Clock.awake.now(io);
+            lora_set = try lora_mod.loadSpecs(io, alloc, lora_specs);
+            self.active_loras = &lora_set.?;
+        }
+        defer {
+            self.active_loras = null;
+            if (lora_set) |*ls| ls.deinit();
+        }
         try self.load(cache_slots, pin, l2_ram_gb, vram_cap_mb, reserve_dflash_mb);
+        if (lora_set) |*ls| {
+            const ldt = @as(f64, @floatFromInt(lora_t0.durationTo(Io.Clock.awake.now(io)).nanoseconds)) * 1e-9;
+            std.debug.print("[lora] dynamically merged {d}/{d} adapter matrices in VRAM (0% runtime overhead, 0 MiB extra VRAM) in {d:.2}s\n", .{
+                ls.applied_count, ls.matrices.len, ldt,
+            });
+            if (ls.applied_count == 0) {
+                std.debug.print("[lora] warning: 0 adapter matrices matched packed model tensors\n", .{});
+            }
+        }
         if (self.qsa_sparse != null) {
             self.sparse.setPacketSink(.{ .ctx = &self.qsa_sparse.?, .upload = QsaStage.uploadSealed });
         }
@@ -590,6 +644,10 @@ pub const Engine = struct {
         if (self.vision) |v| v.deinit();
         if (self.dflash) |df| df.deinit();
         if (self.verify_logits_host) |vl| alloc.free(vl);
+        if (self.verify_topk_ids_pin) |p| self.device.driver.freeMem(p);
+        if (self.verify_topk_vals_pin) |p| self.device.driver.freeMem(p);
+        if (self.verify_tasks_pin) |p| self.device.driver.freeMem(p);
+        if (self.verify_act_pin) |p| self.device.driver.freeMem(p);
         self.cpu_pool.deinit(alloc);
         self.sparse.deinit();
         self.tokenizer.deinit();
@@ -1187,6 +1245,15 @@ pub const Engine = struct {
         self.verify_qsa_stage_v = try self.device.allocDevice(g.qsa_layers * B * g.kv_heads * g.head_dim * @sizeOf(f16));
         self.verify_logits_dev = try self.device.allocDevice(B * g.vocab * f32b);
         self.verify_logits_host = try self.alloc.alloc(f32, B * g.vocab);
+        const topk_elems = B * dflash_mod.topk_chunks * dflash_mod.selector_top_k;
+        self.verify_topk_ids_dev = try self.device.allocDevice(topk_elems * @sizeOf(u32));
+        self.verify_topk_vals_dev = try self.device.allocDevice(topk_elems * f32b);
+        self.verify_topk_ids_pin = try self.device.driver.allocHost(topk_elems * @sizeOf(u32), 64);
+        self.verify_topk_vals_pin = try self.device.driver.allocHost(topk_elems * f32b, 64);
+        const max_tasks = B * (g.routed + 1);
+        self.verify_tasks_dev = try self.device.allocDevice(max_tasks * @sizeOf(gpu.MoeTileTask));
+        self.verify_tasks_pin = try self.device.driver.allocHost(max_tasks * @sizeOf(gpu.MoeTileTask), 64);
+        self.verify_act_pin = try self.device.driver.allocHost(B * (hidden / 32) * @sizeOf(quant.ActQ8_32Cpu), 64);
     }
 
     pub fn reset(self: *Engine) !void {
@@ -1449,16 +1516,15 @@ pub const Engine = struct {
             const tp0 = if (p_on) Io.Clock.awake.now(self.io) else clock.*;
             const p = self.ple_weights;
             defer self.mark(clock, 1);
-            if (!self.usm_ready or !self.qsa_gpu or self.batched_decode) {
+            if (!self.usm_ready or !self.qsa_gpu) {
                 var emb: [hidden]f32 = undefined;
                 try self.ple.readCached(&self.ple_cache, token, self.tokens.items, &emb);
-                const saved_cl = self.device.driver.active_cl;
-                self.device.driver.active_cl = self.device.driver.imm_compute;
                 try self.device.uploadBytes(self.ple_emb_dev, std.mem.sliceAsBytes(&emb));
-                self.device.driver.active_cl = saved_cl;
             }
             if (self.batched_decode) {
                 try self.device.driver.beginDecodeBatch(i);
+                const ple_off = residual * @sizeOf(f32);
+                try self.device.driver.copyQueued(self.ple_emb_dev, self.device.host.? + ple_off, hidden * @sizeOf(f32));
                 if (self.pending_cpu_out_layer) |pl| {
                     const prev_host = self.host_cpu_out.? + pl * hidden * @sizeOf(f32);
                     try self.device.driver.copyQueued(self.dev.update, prev_host, hidden * @sizeOf(f32));
@@ -1473,6 +1539,9 @@ pub const Engine = struct {
             if (p_on) self.dprof.ple_ns += @intCast(tp0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
         } else if (self.batched_decode) {
             try self.device.driver.beginDecodeBatch(i);
+            if (i == 0) {
+                try self.device.driver.copyQueued(self.dev.x, self.device.host.?, residual * @sizeOf(f32));
+            }
             if (self.pending_cpu_out_layer) |pl| {
                 const prev_host = self.host_cpu_out.? + pl * hidden * @sizeOf(f32);
                 try self.device.driver.copyQueued(self.dev.update, prev_host, hidden * @sizeOf(f32));
@@ -1543,11 +1612,13 @@ pub const Engine = struct {
         }
         const use_batched = self.prefer_batched_decode and self.usm_ready and !(self.all_experts_resident and self.l1_preloaded);
         for (1..g.streams) |stream| @memcpy(xh[stream * hidden ..][0..hidden], xh[0..hidden]);
-        if (self.usm_ready and self.qsa_gpu and !use_batched) {
-            // Queue token embedding + layer-1 PLE embedding asynchronously on in-order imm_compute (0 syncImm stalls!)
+        if (self.usm_ready and self.qsa_gpu) {
+            // Stage token embedding + layer-1 PLE embedding into pinned host USM (0 copySync stalls on both BMG and ACM!)
             const x_bytes = std.mem.sliceAsBytes(xh);
             @memcpy(self.device.host.?[0..x_bytes.len], x_bytes);
-            try self.device.driver.copyQueued(self.dev.x, self.device.host.?, x_bytes.len);
+            if (!use_batched) {
+                try self.device.driver.copyQueued(self.dev.x, self.device.host.?, x_bytes.len);
+            }
             if (p_on) self.dprof.emb_ns += @intCast(tok_t0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
             self.mark(&clock, 0);
             const tp0 = if (p_on) Io.Clock.awake.now(self.io) else clock;
@@ -1556,7 +1627,9 @@ pub const Engine = struct {
             const ple_bytes = std.mem.sliceAsBytes(&ple_emb);
             const ple_off = x_bytes.len;
             @memcpy(self.device.host.?[ple_off..][0..ple_bytes.len], ple_bytes);
-            try self.device.driver.copyQueued(self.ple_emb_dev, self.device.host.? + ple_off, ple_bytes.len);
+            if (!use_batched) {
+                try self.device.driver.copyQueued(self.ple_emb_dev, self.device.host.? + ple_off, ple_bytes.len);
+            }
             if (p_on) self.dprof.ple_ns += @intCast(tp0.durationTo(Io.Clock.awake.now(self.io)).nanoseconds);
         } else {
             try self.device.uploadBytes(self.dev.x, std.mem.sliceAsBytes(xh));
@@ -1816,7 +1889,9 @@ pub const Engine = struct {
         const expected_seq = self.decode_seq;
         const mb = self.host_mailbox.?;
         const xq_u32_cnt: u32 = @intCast(((hidden / 32) * @sizeOf(quant.ActQ8_32Cpu)) / 4);
-        const use_route_event = true;
+        // On Alchemist (batched_decode), zeEventHostSynchronize adds ~70-90us WDDM KMD round-trip per layer (~3.2ms/tok).
+        // Polling the system-scope atomic sequence in pinned host_mb wakes up in ~1-2us via PCIe posted write!
+        const use_route_event = !self.batched_decode;
         try self.device.routerTop8Hybrid(
             base,
             base + g.experts * @sizeOf(f32),
@@ -1847,7 +1922,7 @@ pub const Engine = struct {
                 std.atomic.spinLoopHint();
                 spins += 1;
                 if (spins == 50_000_000) {
-                    try self.device.driver.syncImm();
+                    if (self.batched_decode) try self.device.driver.syncCompute() else try self.device.driver.syncImm();
                     break;
                 }
             }
@@ -1944,6 +2019,7 @@ pub const Engine = struct {
     pub const forwardPrefillMacroWithScratch = prefill.forwardPrefillMacroWithScratch;
 
     pub const verifyBlock = speculative.verifyBlock;
+    pub const verifyBlockFullLogits = speculative.verifyBlockFullLogits;
     pub const commitVerify = speculative.commitVerify;
 
     pub const SubblockDump = struct {

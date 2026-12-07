@@ -114,6 +114,9 @@ pub const Gpu = struct {
     qsa_prep_k: ze.ZeKernelHandle = undefined,
     ple_post_k: ze.ZeKernelHandle = undefined,
     ple_post_b_k: ze.ZeKernelHandle = undefined,
+    ple_norm_gate_b_k: ze.ZeKernelHandle = undefined,
+    ple_conv_apply_b_k: ze.ZeKernelHandle = undefined,
+    ple_hist_upd_b_k: ze.ZeKernelHandle = undefined,
     moe_merge_scatter_k: ze.ZeKernelHandle = undefined,
     moe_merge_scatter_var_k: ze.ZeKernelHandle = undefined,
     moe_gu_m2_k: ze.ZeKernelHandle = undefined,
@@ -149,7 +152,9 @@ pub const Gpu = struct {
     sealkv_vit_b2_k: ze.ZeKernelHandle = undefined,
     sealkv_decode_k: ze.ZeKernelHandle = undefined,
     sealkv_merge_k: ze.ZeKernelHandle = undefined,
+    sealkv_merge_b_k: ze.ZeKernelHandle = undefined,
     sealkv_causal_k: ze.ZeKernelHandle = undefined,
+    sealkv_verify_k: ze.ZeKernelHandle = undefined,
     sealkv_cb: [*]u8 = undefined,
     sealkv_rht: [*]u8 = undefined,
     dflash_rmsnorm_k: ze.ZeKernelHandle = undefined,
@@ -157,13 +162,18 @@ pub const Gpu = struct {
     dflash_kv_append_k: ze.ZeKernelHandle = undefined,
     dflash_qk_norm_rope_k: ze.ZeKernelHandle = undefined,
     dflash_attn_sw_k: ze.ZeKernelHandle = undefined,
+    dflash_attn_sw_sk_k: ze.ZeKernelHandle = undefined,
+    dflash_attn_sw_merge_k: ze.ZeKernelHandle = undefined,
     dflash_silu_mul_k: ze.ZeKernelHandle = undefined,
     dflash_topk16_k: ze.ZeKernelHandle = undefined,
     dflash_copy_tap_k: ze.ZeKernelHandle = undefined,
     hc_down_inj_silu_k: ze.ZeKernelHandle = undefined,
+    hc_down_inj_silu_sm_k: ze.ZeKernelHandle = undefined,
     hc_up_fused_k: ze.ZeKernelHandle = undefined,
     hc_up_reduce_k: ze.ZeKernelHandle = undefined,
+    hc_up_reduce_sm_k: ze.ZeKernelHandle = undefined,
     multi_proj4_k: ze.ZeKernelHandle = undefined,
+    multi_proj4_sm_k: ze.ZeKernelHandle = undefined,
     qsa_sk_out: [*]u8 = undefined,
     qsa_sk_peak: [*]u8 = undefined,
     qsa_sk_mass: [*]u8 = undefined,
@@ -187,6 +197,8 @@ pub const Gpu = struct {
     gemm_f32_xmx_k: ?ze.ZeKernelHandle = null,
     gemm_f32_skinny_k: ze.ZeKernelHandle = undefined,
     gemm_q8xe2_m32_k: ze.ZeKernelHandle = undefined,
+    gemm_q8xe2_smallm_k: ze.ZeKernelHandle = undefined,
+    gemm_q4xe2_smallm_k: ze.ZeKernelHandle = undefined,
     moe_gu_batch_q8_k: ?ze.ZeKernelHandle = null,
     moe_dn_batch_k: ?ze.ZeKernelHandle = null,
     moe_count: usize = 0,
@@ -320,6 +332,9 @@ pub const Gpu = struct {
         self.qsa_prep_k = try self.driver.createKernel(fast_module, "qsa_prep_append_sg16");
         self.ple_post_k = try self.driver.createKernel(fast_module, "ple_post_sg16");
         self.ple_post_b_k = try self.driver.createKernel(fast_module, "ple_post_batched_sg16");
+        self.ple_norm_gate_b_k = try self.driver.createKernel(fast_module, "ple_norm_gate_batched_sg16");
+        self.ple_conv_apply_b_k = try self.driver.createKernel(fast_module, "ple_conv_apply_batched");
+        self.ple_hist_upd_b_k = try self.driver.createKernel(fast_module, "ple_hist_update_batched");
         self.moe_merge_scatter_k = try self.driver.createKernel(fast_module, "moe_merge_scatter");
         self.moe_merge_scatter_var_k = try self.driver.createKernel(fast_module, "moe_merge_scatter_var");
         self.moe_gu_m2_k = try self.driver.createKernel(fast_module, "moe_gu_m2_dp4a");
@@ -358,19 +373,26 @@ pub const Gpu = struct {
         self.sealkv_vit_b2_k = try self.driver.createKernel(fast_module, "sealkv_viterbi_b2_sg16");
         self.sealkv_decode_k = try self.driver.createKernel(xmx_module, "sealkv_decode_splitk_sg16");
         self.sealkv_merge_k = try self.driver.createKernel(fast_module, "sealkv_lse_merge_gate_sg16");
+        self.sealkv_merge_b_k = try self.driver.createKernel(fast_module, "sealkv_lse_merge_gate_batched_sg16");
         self.sealkv_causal_k = try self.driver.createKernel(xmx_module, "sealkv_causal_prefill_sg16");
+        self.sealkv_verify_k = try self.driver.createKernel(xmx_module, "sealkv_verify_splitk_sg16");
         self.dflash_rmsnorm_k = try self.driver.createKernel(fast_module, "dflash_rmsnorm_sg16");
         self.dflash_conv_k = try self.driver.createKernel(fast_module, "dflash_grouped_conv_sg16");
         self.dflash_kv_append_k = try self.driver.createKernel(fast_module, "dflash_kv_append_sg16");
         self.dflash_qk_norm_rope_k = try self.driver.createKernel(fast_module, "dflash_qk_norm_rope_sg16");
         self.dflash_attn_sw_k = try self.driver.createKernel(fast_module, "dflash_attn_sw_sg16");
+        self.dflash_attn_sw_sk_k = try self.driver.createKernel(fast_module, "dflash_attn_sw_splitk_sg16");
+        self.dflash_attn_sw_merge_k = try self.driver.createKernel(fast_module, "dflash_attn_sw_merge_sg16");
         self.dflash_silu_mul_k = try self.driver.createKernel(fast_module, "dflash_silu_mul_sg16");
         self.dflash_topk16_k = try self.driver.createKernel(fast_module, "dflash_topk16_chunks_sg16");
         self.dflash_copy_tap_k = try self.driver.createKernel(fast_module, "dflash_copy_tap_sg16");
         self.hc_down_inj_silu_k = try self.driver.createKernel(fast_module, "hc_down_inject_silu_sg16");
+        self.hc_down_inj_silu_sm_k = try self.driver.createKernel(fast_module, "hc_down_inject_silu_smallm_sg16");
         self.hc_up_fused_k = try self.driver.createKernel(fast_module, "hc_up_fused_q8xe2_sg16");
         self.hc_up_reduce_k = try self.driver.createKernel(fast_module, "hc_up_reduce_q8_sg16");
+        self.hc_up_reduce_sm_k = try self.driver.createKernel(fast_module, "hc_up_reduce_q8_smallm_sg16");
         self.multi_proj4_k = try self.driver.createKernel(fast_module, "multi_proj4_sg16");
+        self.multi_proj4_sm_k = try self.driver.createKernel(fast_module, "multi_proj4_smallm_sg16");
         self.moe_gu_grp_k = try self.driver.createKernel(fast_module, "moe_gu_xmx_all_sg16");
         self.moe_dn_grp_k = try self.driver.createKernel(fast_module, "moe_dn_xmx_all_sg16");
         self.moe_gu_xe2_m16_k = try self.driver.createKernel(fast_module, "moe_gu_q4xe2_xmx_sg16");
@@ -390,6 +412,8 @@ pub const Gpu = struct {
         self.gemm_f16_xmx_k = try self.driver.createKernel(fast_module, "gemm_f16_xmx_sg16");
         self.gemm_f32_skinny_k = try self.driver.createKernel(fast_module, "gemm_f32_skinny_sg16");
         self.gemm_q8xe2_m32_k = try self.driver.createKernel(fast_module, "gemm_q8xe2_xmx_m32_sg16");
+        self.gemm_q8xe2_smallm_k = try self.driver.createKernel(fast_module, "gemm_q8xe2_smallm_sg16");
+        self.gemm_q4xe2_smallm_k = try self.driver.createKernel(fast_module, "gemm_q4xe2_m16_sg16");
         self.gemm_f32_xmx_k = try self.driver.createKernel(fast_module, "gemm_f32_xmx_sg16");
         self.moe_gu_batch_q8_k = try self.driver.createKernel(xmx_module, "moe_gu_q4xe2_batch_q8_sg16");
         self.moe_dn_batch_k = try self.driver.createKernel(fast_module, "moe_dn_q4xe2_batch_sg16");
@@ -493,12 +517,16 @@ pub const Gpu = struct {
         self.driver.destroyKernel(self.sealkv_vit_b2_k);
         self.driver.destroyKernel(self.sealkv_decode_k);
         self.driver.destroyKernel(self.sealkv_merge_k);
+        self.driver.destroyKernel(self.sealkv_merge_b_k);
         self.driver.destroyKernel(self.sealkv_causal_k);
+        self.driver.destroyKernel(self.sealkv_verify_k);
         self.driver.destroyKernel(self.dflash_rmsnorm_k);
         self.driver.destroyKernel(self.dflash_conv_k);
         self.driver.destroyKernel(self.dflash_kv_append_k);
         self.driver.destroyKernel(self.dflash_qk_norm_rope_k);
         self.driver.destroyKernel(self.dflash_attn_sw_k);
+        self.driver.destroyKernel(self.dflash_attn_sw_sk_k);
+        self.driver.destroyKernel(self.dflash_attn_sw_merge_k);
         self.driver.destroyKernel(self.dflash_silu_mul_k);
         self.driver.destroyKernel(self.dflash_topk16_k);
         self.driver.destroyKernel(self.dflash_copy_tap_k);
@@ -525,6 +553,8 @@ pub const Gpu = struct {
         self.driver.destroyKernel(self.gemm_f16_xmx_k);
         self.driver.destroyKernel(self.gemm_f32_skinny_k);
         self.driver.destroyKernel(self.gemm_q8xe2_m32_k);
+        self.driver.destroyKernel(self.gemm_q8xe2_smallm_k);
+        self.driver.destroyKernel(self.gemm_q4xe2_smallm_k);
         if (self.gemm_f32_xmx_k) |k| self.driver.destroyKernel(k);
         if (self.moe_gu_batch_q8_k) |k| self.driver.destroyKernel(k);
         if (self.moe_dn_batch_k) |k| self.driver.destroyKernel(k);
@@ -587,6 +617,11 @@ pub const Gpu = struct {
     fn runLocal2D(self: *Gpu, kernel: ze.ZeKernelHandle, gx: usize, gy: usize, local: usize) !void {
         self.launches += 1;
         try self.driver.launch(self.driver.active_cl, kernel, @intCast(gx), @intCast(gy), 1, @intCast(local), 1, 1);
+    }
+
+    fn runLocal3D(self: *Gpu, kernel: ze.ZeKernelHandle, gx: usize, gy: usize, gz: usize, local: usize) !void {
+        self.launches += 1;
+        try self.driver.launch(self.driver.active_cl, kernel, @intCast(gx), @intCast(gy), @intCast(gz), @intCast(local), 1, 1);
     }
 
     fn fastIndex(codec: gguf.GgmlType) ?usize {
@@ -970,6 +1005,15 @@ pub const Gpu = struct {
     }
 
     pub fn plePostBatched(self: *Gpu, residual: [*]u8, key: [*]u8, value: [*]const u8, norm_k: [*]const u8, norm_q: [*]const u8, norm_c: [*]const u8, conv: [*]const u8, history: [*]u8, pos0: usize, m: usize) !void {
+        if (m > 8) {
+            try self.setArgs(self.ple_norm_gate_b_k, .{ residual, key, value, norm_k, norm_q, norm_c, @as(u32, @intCast(m)) });
+            try self.runLocal2D(self.ple_norm_gate_b_k, g.streams, m, 256);
+            try self.setArgs(self.ple_conv_apply_b_k, .{ residual, key, conv, history, @as(u32, @intCast(pos0)), @as(u32, @intCast(m)) });
+            try self.runLocal2D(self.ple_conv_apply_b_k, g.residual / 256, m, 256);
+            try self.setArgs(self.ple_hist_upd_b_k, .{ key, history, @as(u32, @intCast(pos0)), @as(u32, @intCast(m)) });
+            try self.runLocal(self.ple_hist_upd_b_k, g.residual / 256, 256);
+            return;
+        }
         try self.setArgs(self.ple_post_b_k, .{ residual, key, value, norm_k, norm_q, norm_c, conv, history, @as(u32, @intCast(pos0)), @as(u32, @intCast(m)) });
         try self.runLocal(self.ple_post_b_k, g.streams, 256);
     }
@@ -989,6 +1033,16 @@ pub const Gpu = struct {
         if (m == 2 and codec == .q4_xe2) {
             try self.setArgs(self.linear_q4xe2_b2_k, .{ matrix.memory, xq, out, @as(u32, @intCast(rows)), @as(u32, @intCast(cols)), @as(u64, matrix.stride) });
             try self.runLocal(self.linear_q4xe2_b2_k, std.math.divCeil(usize, rows, 8) catch unreachable, 128);
+            return;
+        }
+        if (m <= 8 and codec == .q8_xe2) {
+            try self.setArgs(self.gemm_q8xe2_smallm_k, .{ matrix.memory, xq, out, @as(u32, @intCast(m)), @as(u32, @intCast(rows)), @as(u32, @intCast(cols)), @as(u64, matrix.stride) });
+            try self.runLocal(self.gemm_q8xe2_smallm_k, std.math.divCeil(usize, rows, 8) catch unreachable, 128);
+            return;
+        }
+        if (m <= 8 and codec == .q4_xe2) {
+            try self.setArgs(self.gemm_q4xe2_smallm_k, .{ matrix.memory, xq, out, @as(u32, @intCast(m)), @as(u32, @intCast(rows)), @as(u32, @intCast(cols)), @as(u64, matrix.stride) });
+            try self.runLocal2D(self.gemm_q4xe2_smallm_k, std.math.divCeil(usize, rows, 8) catch unreachable, 1, 128);
             return;
         }
         if (fastIndex(codec)) |i| {
@@ -1202,6 +1256,21 @@ pub const Gpu = struct {
     }
 
     pub fn dflashAttnSw(self: *Gpu, q: [*]const u8, blk_k: [*]const u8, blk_v: [*]const u8, k_cache: [*]const u8, v_cache: [*]const u8, out: [*]u8, ctx_len: usize, m: usize) !void {
+        if (ctx_len >= 64) {
+            const split_k: usize = if (ctx_len >= 512) 16 else 8;
+            try self.setArgs(self.dflash_attn_sw_sk_k, .{
+                q, blk_k, blk_v, k_cache, v_cache,
+                @as(u32, @intCast(ctx_len)), @as(u32, @intCast(m)), @as(u32, @intCast(split_k)),
+                self.qsa_sk_out, self.qsa_sk_peak, self.qsa_sk_mass,
+            });
+            try self.runLocal3D(self.dflash_attn_sw_sk_k, 2, split_k, m, 128);
+            try self.setArgs(self.dflash_attn_sw_merge_k, .{
+                self.qsa_sk_out, self.qsa_sk_peak, self.qsa_sk_mass,
+                @as(u32, @intCast(split_k)), out,
+            });
+            try self.runLocal2D(self.dflash_attn_sw_merge_k, 16, m, 16);
+            return;
+        }
         try self.setArgs(self.dflash_attn_sw_k, .{ q, blk_k, blk_v, k_cache, v_cache, out, @as(u32, @intCast(ctx_len)), @as(u32, @intCast(m)) });
         try self.runLocal2D(self.dflash_attn_sw_k, 16, m, 16);
     }
@@ -1288,6 +1357,76 @@ pub const Gpu = struct {
             xf, self.act, @as(i32, @intCast(k)),
         });
         try self.runLocal(self.multi_proj4_k, std.math.divCeil(usize, total, 16) catch unreachable, 128);
+    }
+
+    pub fn hcDownInjectSiluSmallM(
+        self: *Gpu,
+        down: Matrix,
+        inj: ?Matrix,
+        xf: [*]const u8,
+        xq: [*]const u8,
+        out_low: [*]u8,
+        out_inj: [*]u8,
+        n_down: usize,
+        n_inj: usize,
+        k: usize,
+        m: usize,
+    ) !void {
+        const has_inj = (inj != null and n_inj > 0);
+        const im = if (has_inj) inj.? else down;
+        const ni: usize = if (has_inj) n_inj else 0;
+        try self.setArgs(self.hc_down_inj_silu_sm_k, .{
+            down.memory, @as(u32, down.codec), @as(u64, down.stride),
+            im.memory,   @as(u32, im.codec),   @as(u64, im.stride),
+            xf,          xq,
+            out_low,     out_inj,
+            @as(i32, @intCast(n_down)), @as(i32, @intCast(ni)), @as(i32, @intCast(k)), @as(i32, @intCast(m)),
+        });
+        try self.runLocal(self.hc_down_inj_silu_sm_k, std.math.divCeil(usize, n_down + ni, 8) catch unreachable, 128);
+    }
+
+    pub fn hcUpReduceQ8SmallM(
+        self: *Gpu,
+        up: Matrix,
+        low_f32: [*]const u8,
+        norm: [*]const u8,
+        out: [*]u8,
+        xq: [*]u8,
+        hidden: usize,
+        k: usize,
+        m: usize,
+    ) !void {
+        try self.setArgs(self.hc_up_reduce_sm_k, .{
+            up.memory, low_f32, norm, out, xq,
+            @as(i32, @intCast(hidden)), @as(i32, @intCast(k)), @as(i32, @intCast(m)), @as(u64, up.stride),
+        });
+        try self.runLocal(self.hc_up_reduce_sm_k, hidden / 32, 128);
+    }
+
+    pub fn multiProj4SmallM(
+        self: *Gpu,
+        m0: Matrix, y0: [*]u8, n0: usize,
+        m1: Matrix, y1: [*]u8, n1: usize,
+        m2: ?Matrix, y2: [*]u8, n2: usize,
+        m3: ?Matrix, y3: [*]u8, n3: usize,
+        xf: [*]const u8,
+        xq: [*]const u8,
+        k: usize,
+        m: usize,
+    ) !void {
+        const w2 = m2 orelse m0;
+        const w3 = m3 orelse m0;
+        const rows2: usize = if (m2 != null) n2 else 0;
+        const rows3: usize = if (m3 != null) n3 else 0;
+        const total = n0 + n1 + rows2 + rows3;
+        try self.setArgs(self.multi_proj4_sm_k, .{
+            m0.memory, @as(u32, m0.codec), @as(u64, m0.stride), y0, @as(i32, @intCast(n0)),
+            m1.memory, @as(u32, m1.codec), @as(u64, m1.stride), y1, @as(i32, @intCast(n1)),
+            w2.memory, @as(u32, w2.codec), @as(u64, w2.stride), y2, @as(i32, @intCast(rows2)),
+            w3.memory, @as(u32, w3.codec), @as(u64, w3.stride), y3, @as(i32, @intCast(rows3)),
+            xf, xq, @as(i32, @intCast(k)), @as(i32, @intCast(m)),
+        });
+        try self.runLocal(self.multi_proj4_sm_k, std.math.divCeil(usize, total, 8) catch unreachable, 128);
     }
 
     pub fn moeGroupedDn(self: *Gpu, expert_ptr: [*]const u8, hq: [*]const u8, tok_ids: [*]const u8, tok_w: [*]const u8, n_tok: usize, batch_out: [*]u8, codec: gguf.GgmlType) !void {
@@ -1539,6 +1678,45 @@ pub const Gpu = struct {
             @as(i32, @intCast(m)), @as(i32, @intCast(stage_stride)), @as(i32, @intCast(stage_q_off)),
         });
         try self.runLocal2D(self.sealkv_causal_k, g.kv_heads, std.math.divCeil(usize, m, 8) catch unreachable, 256);
+    }
+
+    pub fn sealkvVerifySplitK(
+        self: *Gpu,
+        kv: sealkv.LayerDev,
+        lay: sealkv.LayerLayout,
+        stage_k: [*]const u8,
+        stage_v: [*]const u8,
+        q: [*]const u8,
+        gate: [*]const u8,
+        out: [*]u8,
+        xq_out: [*]u8,
+        stage_pos0: usize,
+        old_M: usize,
+        m: usize,
+    ) !void {
+        // qsa_sk_out holds 256 slots: split_k * m <= 256
+        const max_sk: usize = 256 / @max(m, 1);
+        const total = stage_pos0 + m;
+        const target_sk: usize = if (total >= 16384) 64 else if (total >= 2048) 32 else if (total >= 256) 16 else 4;
+        const split_k: usize = @max(@as(usize, 1), @min(max_sk, target_sk));
+        try self.setArgs(self.sealkv_verify_k, .{
+            kv.sink_k, kv.sink_v, kv.ring_k, kv.ring_v,
+            kv.k_codes, kv.v_codes, kv.k_scales, kv.v_scales,
+            kv.k_mean_u, kv.k_mean_s, kv.v_mean_u, kv.v_mean_s,
+            stage_k, stage_v, self.sealkv_cb,
+            q,
+            @as(i32, @intCast(stage_pos0)), @as(i32, @intCast(old_M)),
+            @as(i32, @intCast(lay.max_sealed_rows)), @as(i32, @intCast(lay.max_blocks)),
+            @as(i32, @intCast(lay.mode.bitsK())), @as(i32, @intCast(lay.mode.bitsV())),
+            @as(i32, @intCast(m)), @as(i32, @intCast(m)), @as(i32, @intCast(split_k)),
+            self.qsa_sk_out, self.qsa_sk_peak, self.qsa_sk_mass,
+        });
+        try self.runLocal2D(self.sealkv_verify_k, g.kv_heads, split_k, 256);
+        try self.setArgs(self.sealkv_merge_b_k, .{
+            self.qsa_sk_out, self.qsa_sk_peak, self.qsa_sk_mass,
+            @as(i32, @intCast(split_k)), self.sealkv_rht, gate, out, xq_out,
+        });
+        try self.runLocal2D(self.sealkv_merge_b_k, g.q_heads, m, 16);
     }
 
     pub fn matvec(self: *Gpu, weights: [*]const u8, codec: gguf.GgmlType, x: []const f32, y: []f32) !void {
@@ -2168,6 +2346,50 @@ test "GPU SealKV (K4V2/K2V2/K4V4) seals past boundary and matches FP32 attention
         var got_dec: [g.q_heads][g.head_dim]f32 = undefined;
         try gpu.readDevice(std.mem.bytesAsSlice(f32, std.mem.asBytes(&got_dec)), attn_out_dev);
 
+        // Also verify sealkvVerifySplitK on a speculative 4-token block at pos0 = N (spanning sink + sealed + ring + stage!)
+        const verify_t: usize = 4;
+        const verify_pos0: usize = N - verify_t;
+        const verify_m = sealkv.sealedEnd(verify_pos0);
+        // Re-populate kv cleanly up to verify_pos0 = 508, then compare sealkvCausalPrefill vs sealkvVerifySplitK on [508..512)!
+        const v_m0 = sealkv.sealedEnd(0);
+        const v_m1 = sealkv.sealedEnd(split);
+        try gpu.sealkvPrepStageBatched(qg_dev, k_dev, v_dev, qn_dev, kn_dev, q_out_dev, gate_out_dev, stage_k_dev, stage_v_dev, 0, split);
+        try gpu.sealkvSealRange(kv, lay, stage_k_dev, stage_v_dev, v_m0, v_m1, 0, split);
+        try gpu.sealkvCopyStageToDense(stage_k_dev, stage_v_dev, kv, 0, split, split, v_m1);
+        const mid_rem = verify_pos0 - split;
+        try gpu.sealkvPrepStageBatched(qg_dev + qg_off, k_dev + kv_off, v_dev + kv_off, qn_dev, kn_dev, q_out_dev, gate_out_dev, stage_k_dev, stage_v_dev, split, mid_rem);
+        try gpu.sealkvSealRange(kv, lay, stage_k_dev, stage_v_dev, v_m1, verify_m, split, mid_rem);
+        try gpu.sealkvCopyStageToDense(stage_k_dev, stage_v_dev, kv, split, mid_rem, mid_rem, verify_m);
+
+        const v_qg_off = verify_pos0 * g.q_heads * 2 * g.head_dim * @sizeOf(f32);
+        const v_kv_off = verify_pos0 * g.kv_heads * g.head_dim * @sizeOf(f32);
+        try gpu.sealkvPrepStageBatched(qg_dev + v_qg_off, k_dev + v_kv_off, v_dev + v_kv_off, qn_dev, kn_dev, q_out_dev, gate_out_dev, stage_k_dev, stage_v_dev, verify_pos0, verify_t);
+        try gpu.sealkvCausalPrefill(kv, lay, stage_k_dev, stage_v_dev, q_out_dev, gate_out_dev, attn_out_dev, verify_pos0, verify_m, verify_t);
+        var got_v_pf: [verify_t][g.q_heads][g.head_dim]f32 = undefined;
+        try gpu.readDevice(std.mem.bytesAsSlice(f32, std.mem.asBytes(&got_v_pf)), attn_out_dev);
+        const v_act_dev = try gpu.allocDevice(verify_t * (g.q_heads * g.head_dim / 32) * 40);
+        try gpu.sealkvVerifySplitK(kv, lay, stage_k_dev, stage_v_dev, q_out_dev, gate_out_dev, attn_out_dev, v_act_dev, verify_pos0, verify_m, verify_t);
+        var got_v_sk: [verify_t][g.q_heads][g.head_dim]f32 = undefined;
+        try gpu.readDevice(std.mem.bytesAsSlice(f32, std.mem.asBytes(&got_v_sk)), attn_out_dev);
+
+        var dot_v: f64 = 0;
+        var n_vp: f64 = 0;
+        var n_vs: f64 = 0;
+        var max_v_diff: f32 = 0;
+        for (0..verify_t) |ti| {
+            for (0..g.q_heads) |h| {
+                for (0..g.head_dim) |d| {
+                    const a = @as(f64, got_v_pf[ti][h][d]);
+                    const b_val = @as(f64, got_v_sk[ti][h][d]);
+                    dot_v += a * b_val;
+                    n_vp += a * a;
+                    n_vs += b_val * b_val;
+                    max_v_diff = @max(max_v_diff, @abs(got_v_pf[ti][h][d] - got_v_sk[ti][h][d]));
+                }
+            }
+        }
+        const cos_v_sk = dot_v / (@sqrt(n_vp) * @sqrt(n_vs));
+
         var dot_ref: f64 = 0;
         var n_ref: f64 = 0;
         var n_dec: f64 = 0;
@@ -2187,11 +2409,12 @@ test "GPU SealKV (K4V2/K2V2/K4V4) seals past boundary and matches FP32 attention
         }
         const cos_ref = dot_ref / (@sqrt(n_ref) * @sqrt(n_dec));
         const cos_pf_dec = dot_pf / (@sqrt(n_pf) * @sqrt(n_dec));
-        std.debug.print("  GPU {s} (N={d}, sealed={d}): cos_vs_fp32={d:.6} | cos_pf_vs_dec={d:.6}\n", .{
-            mode.name(), N, m2 - sealkv.sink_rows, cos_ref, cos_pf_dec,
+        std.debug.print("  GPU {s} (N={d}, sealed={d}): cos_vs_fp32={d:.6} | cos_pf_vs_dec={d:.6} | cos_vsplitk={d:.6} (max_diff={e:.2})\n", .{
+            mode.name(), N, m2 - sealkv.sink_rows, cos_ref, cos_pf_dec, cos_v_sk, max_v_diff,
         });
         const min_cos: f64 = if (mode == .k2v2) 0.992 else 0.997;
         try std.testing.expect(cos_ref > min_cos);
         try std.testing.expect(cos_pf_dec > 0.995);
+        try std.testing.expect(cos_v_sk > 0.9999);
     }
 }

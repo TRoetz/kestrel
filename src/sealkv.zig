@@ -14,9 +14,9 @@ pub const cptc_a1: u32 = 0x4E00; // 312 << 6
 pub const codebook_sigma: f32 = 2.0;
 
 pub const Mode = enum(u8) {
-    k4v2 = 0, // Default: 4-bit K + 2-bit V (~3.32 b/v, lossless & 372 MiB smaller than Q4_0 @ 256K)
-    k2v2 = 1, // Max savings: 2-bit K + 2-bit V (~2.32 b/v, ~692 MiB smaller than Q4_0 @ 256K)
-    k4v4 = 2, // Lossless: 4-bit K + 4-bit V (~4.32 b/v, ~52 MiB smaller than Q4_0 @ 256K)
+    k4v2 = 0, // Balanced: 4-bit K + 2-bit V (~3.32 b/v, saves ~240 MiB vs K4V4 @ 192K)
+    k2v2 = 1, // Max savings: 2-bit K + 2-bit V (~2.32 b/v, saves ~480 MiB vs K4V4 @ 192K)
+    k4v4 = 2, // Default (lossless quality): 4-bit K + 4-bit V (~4.32 b/v)
 
     pub fn parse(s: []const u8) !Mode {
         if (std.mem.eql(u8, s, "k4v2") or std.mem.eql(u8, s, "sealkv-k4v2") or std.mem.eql(u8, s, "3bit")) return .k4v2;

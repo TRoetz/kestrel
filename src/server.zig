@@ -3,6 +3,7 @@ const Engine = @import("engine.zig").Engine;
 const chat = @import("chat.zig");
 const generate = @import("generate.zig");
 const sp = @import("stream_parser.zig");
+const tok = @import("tokenizer.zig");
 const Io = std.Io;
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 
@@ -357,6 +358,26 @@ fn jsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
     return if (val == .bool) val.bool else null;
 }
 
+fn jsonCjkGuard(obj: std.json.ObjectMap, key: []const u8) ?tok.CjkGuard {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .bool => |b| if (b) .on else .off,
+        .string => |s| tok.CjkGuard.parse(s) catch null,
+        else => null,
+    };
+}
+
+fn shouldBanCjkForMessages(msgs: []const chat.Message) bool {
+    for (msgs) |m| {
+        if (std.mem.eql(u8, m.role, "user")) {
+            if (tok.textRequestsCjk(m.content)) return false;
+        } else if (std.mem.eql(u8, m.role, "system")) {
+            if (tok.textContainsCjk(m.content)) return false;
+        }
+    }
+    return true;
+}
+
 fn stripQuery(target: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
 }
@@ -571,6 +592,9 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     const tb_req = jsonUsize(root_obj, "thinking_token_budget") orelse
         (if (ctk_obj) |c| jsonUsize(c, "thinking_token_budget") else null);
     if (tb_req) |v| sample_cfg.think_budget = v;
+    const cg_req = jsonCjkGuard(root_obj, "cjk_guard") orelse
+        (if (ctk_obj) |c| jsonCjkGuard(c, "cjk_guard") else null);
+    if (cg_req) |v| sample_cfg.cjk_guard = v;
 
     if (engine.sampling.temp) |v| {
         sample_cfg.temperature = v;
@@ -582,6 +606,10 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     if (engine.sampling.min_p) |v| sample_cfg.min_p = v;
     if (engine.sampling.presence_penalty) |v| sample_cfg.presence_penalty = v;
     if (engine.sampling.think_budget > 0) sample_cfg.think_budget = engine.sampling.think_budget;
+    if (engine.sampling.cjk_guard) |v| sample_cfg.cjk_guard = v;
+    if (sample_cfg.cjk_guard == .auto) {
+        sample_cfg.ban_cjk = shouldBanCjkForMessages(msgs.items);
+    }
 
     const prompt = chat.promptWithOptions(a, &engine.tokenizer, msgs.items, tools_str, .{
         .effort = effort,
@@ -625,8 +653,13 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
     };
 
     const vis_hash: u64 = if (all_vis.items.len > 0) std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(all_vis.items)) else 0;
-    std.debug.print("[serve] req: {d} msgs, {d} tok, max={d}, temp={d:.2} (think={d:.2}), top_p={d:.2}, effort={s}, tools={}\n", .{
-        msgs.items.len, prompt.len, max, sample_cfg.temperature, sample_cfg.think_temperature orelse sample_cfg.temperature, sample_cfg.top_p, effort, tools_str != null,
+    const cjk_ban_active = switch (sample_cfg.cjk_guard) {
+        .on => true,
+        .off => false,
+        .auto => sample_cfg.ban_cjk orelse false,
+    };
+    std.debug.print("[serve] req: {d} msgs, {d} tok, max={d}, temp={d:.2} (think={d:.2}), top_p={d:.2}, effort={s}, tools={}, cjk_guard={s}({s})\n", .{
+        msgs.items.len, prompt.len, max, sample_cfg.temperature, sample_cfg.think_temperature orelse sample_cfg.temperature, sample_cfg.top_p, effort, tools_str != null, sample_cfg.cjk_guard.name(), if (cjk_ban_active) "ban" else "allow",
     });
     engine.in_side_req = is_side_req;
     engine.req_vision_hash = vis_hash;
@@ -793,4 +826,24 @@ fn handle(io: Io, alloc: std.mem.Allocator, engine: *Engine, stream: Io.net.Stre
 fn badRequest(req: *std.http.Server.Request, a: std.mem.Allocator, message: []const u8) !void {
     const output = try std.json.Stringify.valueAlloc(a, .{ .@"error" = .{ .message = message } }, .{});
     return req.respond(output, .{ .extra_headers = json_hdr, .keep_alive = false, .status = .bad_request });
+}
+
+test "shouldBanCjkForMessages ignores tool noise and allows explicit CJK user/system prompts" {
+    const exa_case = [_]chat.Message{
+        .{ .role = "system", .content = "You are a helpful coding assistant." },
+        .{ .role = "user", .content = "Answer in Russian, briefly what a kestrel is." },
+        .{ .role = "tool", .content = "Wikipedia sidebar: English | Русский | 中文 | 日本語" },
+    };
+    try std.testing.expect(shouldBanCjkForMessages(&exa_case));
+
+    const zh_req = [_]chat.Message{
+        .{ .role = "user", .content = "Translate 'kestrel' into Chinese." },
+    };
+    try std.testing.expect(!shouldBanCjkForMessages(&zh_req));
+
+    const zh_sys = [_]chat.Message{
+        .{ .role = "system", .content = "你是一个有用的助手。" },
+        .{ .role = "user", .content = "Hello" },
+    };
+    try std.testing.expect(!shouldBanCjkForMessages(&zh_sys));
 }

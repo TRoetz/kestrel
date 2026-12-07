@@ -6,7 +6,37 @@ const generate = @import("generate.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const version = "v0.2.0";
+pub const version = "v0.3.0";
+pub const default_prompt_tokens: usize = 16384;
+pub const default_decode_tokens: usize = 512;
+pub const full_presets = [_]usize{ 16384, 32768, 65536, 131072 };
+
+pub const Preset = enum {
+    p16k,
+    p32k,
+    p64k,
+    p128k,
+    full,
+
+    pub fn parse(s: []const u8) !Preset {
+        if (std.ascii.eqlIgnoreCase(s, "16k") or std.mem.eql(u8, s, "16384")) return .p16k;
+        if (std.ascii.eqlIgnoreCase(s, "32k") or std.mem.eql(u8, s, "32768")) return .p32k;
+        if (std.ascii.eqlIgnoreCase(s, "64k") or std.mem.eql(u8, s, "65536")) return .p64k;
+        if (std.ascii.eqlIgnoreCase(s, "128k") or std.mem.eql(u8, s, "131072")) return .p128k;
+        if (std.ascii.eqlIgnoreCase(s, "full") or std.ascii.eqlIgnoreCase(s, "all")) return .full;
+        return error.InvalidBenchPreset;
+    }
+
+    pub fn promptTokens(self: Preset) usize {
+        return switch (self) {
+            .p16k => 16384,
+            .p32k => 32768,
+            .p64k => 65536,
+            .p128k => 131072,
+            .full => default_prompt_tokens,
+        };
+    }
+};
 
 const MEMORYSTATUSEX = extern struct {
     dwLength: u32 = @sizeOf(MEMORYSTATUSEX),
@@ -112,8 +142,9 @@ fn buildPromptTokens(alloc: Allocator, engine: *const Engine, target_tokens: usi
         "keeping hot experts resident in VRAM while streaming cold misses from system RAM " ++
         "avoids NVMe thrashing and maintains steady token generation throughput.\n";
     const suffix_text =
-        "\n\nNow write a concise, original technical explanation of how PCIe DMA overlap, " ++
-        "associative expert caches, and 4-bit KV quantization interact during long-context inference:\n";
+        "\n\nNow write a comprehensive, detailed, multi-section technical deep-dive (at least 800 words) " ++
+        "explaining how PCIe DMA overlap, associative L1/L2 expert caches, hybrid recurrent-attention layers, " ++
+        "and 4-bit SealKV quantization interact during long-context MoE inference:\n";
     const chunk = try engine.tokenizer.encode(alloc, seed_text, false);
     defer alloc.free(chunk);
     const suffix = try engine.tokenizer.encode(alloc, suffix_text, false);
@@ -161,7 +192,7 @@ fn saveBenchmarkRow(io: Io, alloc: Allocator, row: []const u8) !void {
     const fresh = try std.fmt.allocPrint(
         alloc,
         "# kestrel Benchmark Result\n\n" ++
-            "| GPU | CPU | RAM | In-Memory | Prefill (4096) | Decode (128) | L1 VRAM Hit | Version |\n" ++
+            "| GPU | CPU | RAM | In-Memory | Prefill | Decode | L1 VRAM Hit | Version |\n" ++
             "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |\n" ++
             "{s}\n",
         .{row},
@@ -170,7 +201,39 @@ fn saveBenchmarkRow(io: Io, alloc: Allocator, row: []const u8) !void {
     try cwd.writeFile(io, .{ .sub_path = "BENCHMARKS.md", .data = fresh });
 }
 
+fn formatPromptLabel(buf: *[32]u8, prompt_tokens: usize, gen_tokens: usize) []const u8 {
+    if (prompt_tokens >= 1024 and (prompt_tokens % 1024) == 0) {
+        return std.fmt.bufPrint(buf, "{d}K+{d}", .{ prompt_tokens / 1024, gen_tokens }) catch "";
+    }
+    return std.fmt.bufPrint(buf, "{d}+{d}", .{ prompt_tokens, gen_tokens }) catch "";
+}
+
+fn benchSampleConfig(engine: *const Engine) generate.SampleConfig {
+    var cfg: generate.SampleConfig = .{ .ignore_eos = true };
+    if (engine.sampling.temp) |v| {
+        cfg.temperature = v;
+        if (v <= 0.0 and engine.sampling.think_temp == null) cfg.think_temperature = null;
+    }
+    if (engine.sampling.think_temp) |v| cfg.think_temperature = if (v < 0.0) null else v;
+    if (engine.sampling.top_p) |v| cfg.top_p = v;
+    if (engine.sampling.top_k) |v| cfg.top_k = v;
+    if (engine.sampling.min_p) |v| cfg.min_p = v;
+    if (engine.sampling.presence_penalty) |v| cfg.presence_penalty = v;
+    if (engine.sampling.think_budget > 0) cfg.think_budget = engine.sampling.think_budget;
+    if (engine.sampling.cjk_guard) |cg| cfg.cjk_guard = cg;
+    return cfg;
+}
+
 pub fn run(io: Io, engine: *Engine, alloc: Allocator, prompt_tokens: usize, gen_tokens: usize, out: *std.Io.Writer) !void {
+    const tiers = [_]usize{prompt_tokens};
+    return runTiers(io, engine, alloc, &tiers, gen_tokens, out);
+}
+
+pub fn runFull(io: Io, engine: *Engine, alloc: Allocator, gen_tokens: usize, out: *std.Io.Writer) !void {
+    return runTiers(io, engine, alloc, &full_presets, gen_tokens, out);
+}
+
+pub fn runTiers(io: Io, engine: *Engine, alloc: Allocator, prompt_tiers: []const usize, gen_tokens: usize, out: *std.Io.Writer) !void {
     try engine.preloadExperts();
 
     const gpu_name = std.mem.sliceTo(&engine.device.driver.props.name, 0);
@@ -191,49 +254,85 @@ pub fn run(io: Io, engine: *Engine, alloc: Allocator, prompt_tokens: usize, gen_
             "GPU      : {s} ({d} GB VRAM)\n" ++
             "CPU      : {s}\n" ++
             "RAM      : {s} ({d:.1}% experts in VRAM+RAM: {d} L1 + {d} L2)\n" ++
-            "Workload : {d} prompt + {d} decode ({s}, ctx={d})\n\n",
-        .{ version, gpu_name, vram_gb, cpu_name, ram_spec, in_mem_pct, l1_slots, l2_slots, prompt_tokens, gen_tokens, engine.kv_mode.name(), engine.context },
+            "Config   : {s}, ctx={d}, decode={d} tok{s}\n\n",
+        .{
+            version,
+            gpu_name,
+            vram_gb,
+            cpu_name,
+            ram_spec,
+            in_mem_pct,
+            l1_slots,
+            l2_slots,
+            engine.kv_mode.name(),
+            engine.context,
+            gen_tokens,
+            if (prompt_tiers.len > 1) " (full suite: 16K / 32K / 64K / 128K)" else "",
+        },
     );
     try out.flush();
 
-    const input_main = try buildPromptTokens(alloc, engine, prompt_tokens);
-    defer alloc.free(input_main);
+    const sample_cfg = benchSampleConfig(engine);
+    var saved_any = false;
 
-    try out.print("Running {d}-token prefill + {d}-token decode...\n", .{ prompt_tokens, gen_tokens });
-    try out.flush();
-    const res = try generate.run(io, engine, alloc, input_main, gen_tokens);
-    defer res.deinit(alloc);
-    if (engine.profile_detail) {
-        engine.printDecodeProfile();
-        engine.printDecodeGpuDiag(input_main[input_main.len - 1]) catch {};
+    for (prompt_tiers, 0..) |prompt_tokens, tier_idx| {
+        if (prompt_tokens + gen_tokens > engine.context) {
+            try out.print("[bench] skipping {d} prompt + {d} decode (exceeds context window {d}; pass --ctx {d})\n\n", .{
+                prompt_tokens, gen_tokens, engine.context, prompt_tokens + gen_tokens,
+            });
+            try out.flush();
+            continue;
+        }
+        if (tier_idx > 0) try engine.reset();
+
+        var lbl_buf: [32]u8 = undefined;
+        const test_label = formatPromptLabel(&lbl_buf, prompt_tokens, gen_tokens);
+
+        const input_main = try buildPromptTokens(alloc, engine, prompt_tokens);
+        defer alloc.free(input_main);
+
+        try out.print("Running {d}-token prefill + {d}-token decode ({s})...\n", .{ prompt_tokens, gen_tokens, test_label });
+        try out.flush();
+        const res = try generate.runEx(io, engine, alloc, input_main, gen_tokens, sample_cfg, null);
+        defer res.deinit(alloc);
+        if (engine.profile_detail) {
+            engine.printDecodeProfile();
+            engine.printDecodeGpuDiag(input_main[input_main.len - 1]) catch {};
+        }
+        const prefill_tps = @as(f64, @floatFromInt(res.input_tokens)) / res.prefill_secs;
+        const decode_tps = @as(f64, @floatFromInt(res.generated -| 1)) / res.decode_secs;
+        const l1_hit_pct = 100.0 * res.cache_hit_rate;
+
+        const row = try std.fmt.allocPrint(
+            alloc,
+            "| {s} ({d} GB) | {s} | {s} | {d:.1}% | {d:.1} tok/s | {d:.1} tok/s | {d:.1}% | {s} ({s}, {s}) |",
+            .{ gpu_name, vram_gb, cpu_name, ram_spec, in_mem_pct, prefill_tps, decode_tps, l1_hit_pct, version, engine.kv_mode.name(), test_label },
+        );
+        defer alloc.free(row);
+
+        const saved = blk: {
+            saveBenchmarkRow(io, alloc, row) catch break :blk false;
+            break :blk true;
+        };
+        saved_any = saved_any or saved;
+
+        try out.print(
+            "\nResults ({s}):\n" ++
+                "  Prefill ({d} tok) : {d:.1} tok/s ({d:.2} s)\n" ++
+                "  Decode  ({d} tok) : {d:.1} tok/s ({d:.1}% L1 VRAM hit)\n\n" ++
+                "Markdown row:\n" ++
+                "  {s}\n\n",
+            .{ test_label, res.input_tokens, prefill_tps, res.prefill_secs, res.generated, decode_tps, l1_hit_pct, row },
+        );
+        try out.flush();
     }
-    const prefill_tps = @as(f64, @floatFromInt(res.input_tokens)) / res.prefill_secs;
-    const decode_tps = @as(f64, @floatFromInt(res.generated -| 1)) / res.decode_secs;
-    const l1_hit_pct = 100.0 * res.cache_hit_rate;
-
-    const row = try std.fmt.allocPrint(
-        alloc,
-        "| {s} ({d} GB) | {s} | {s} | {d:.1}% | {d:.1} tok/s | {d:.1} tok/s | {d:.1}% | {s} |",
-        .{ gpu_name, vram_gb, cpu_name, ram_spec, in_mem_pct, prefill_tps, decode_tps, l1_hit_pct, version },
-    );
-    defer alloc.free(row);
-
-    const saved = blk: {
-        saveBenchmarkRow(io, alloc, row) catch break :blk false;
-        break :blk true;
-    };
 
     try out.print(
-        "\nResults:\n" ++
-            "  Prefill ({d} tok) : {d:.1} tok/s ({d:.2} s)\n" ++
-            "  Decode  ({d} tok) : {d:.1} tok/s ({d:.1}% L1 VRAM hit)\n\n" ++
-            "Issue title:\n" ++
-            "  [Benchmark] {s} ({d} GB) + {s} + {s}\n\n" ++
-            "Markdown row:\n" ++
-            "  {s}\n\n",
-        .{ res.input_tokens, prefill_tps, res.prefill_secs, res.generated, decode_tps, l1_hit_pct, gpu_name, vram_gb, cpu_name, ram_spec, row },
+        "Issue title:\n" ++
+            "  [Benchmark] {s} ({d} GB) + {s} + {s}\n\n",
+        .{ gpu_name, vram_gb, cpu_name, ram_spec },
     );
-    if (saved) {
+    if (saved_any) {
         try out.writeAll("Saved to BENCHMARKS.md. Submit your result:\n  https://github.com/orphytype/kestrel/issues/new?template=benchmark.yml\n");
     } else {
         try out.writeAll("Submit your result:\n  https://github.com/orphytype/kestrel/issues/new?template=benchmark.yml\n");

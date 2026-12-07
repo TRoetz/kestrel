@@ -35,6 +35,13 @@ pub fn mixBatched(self: *Engine, h: Hc, x: [*]const u8, out: [*]u8, inject: [*]u
 pub fn mixBatchedQ8(self: *Engine, h: Hc, x: [*]const u8, out: [*]u8, xq_out: [*]u8, inject: [*]u8, m: usize) !void {
     const b = &self.batch;
     try self.device.hcNormQ8Batched(x, h.norm_dev, b.norm, b.act, hidden, m);
+    const up_codec: gguf.GgmlType = @fromBackingInt(@intCast(h.up.codec));
+    const can_fuse_down = m <= 8 and gpu.Gpu.isMultiCodec(h.down.codec) and (h.inject == null or gpu.Gpu.isMultiCodec(h.inject.?.codec));
+    if (can_fuse_down and up_codec == .q8_xe2 and g.rank == 256) {
+        try self.device.hcDownInjectSiluSmallM(h.down, h.inject, b.norm, b.act, b.low, inject, g.rank, if (h.inject != null) g.streams else 0, residual, m);
+        try self.device.hcUpReduceQ8SmallM(h.up, b.low, b.norm, out, xq_out, hidden, g.rank, m);
+        return;
+    }
     try self.device.gemmBatched(h.down, b.norm, b.act, m, residual, b.low, g.rank);
     if (h.inject) |w| try self.device.gemmBatched(w, b.norm, b.act, m, residual, inject, g.streams);
     try self.device.hcPrepareQ8Batched(b.low, inject, b.act, g.rank, g.streams, m);
@@ -45,6 +52,13 @@ pub fn mixBatchedQ8(self: *Engine, h: Hc, x: [*]const u8, out: [*]u8, xq_out: [*
 pub fn scatterMixBatchedQ8(self: *Engine, h: Hc, x: [*]u8, upd: [*]const u8, out: [*]u8, xq_out: [*]u8, inject: [*]u8, m: usize) !void {
     const b = &self.batch;
     try self.device.hcScatterNormQ8Batched(x, upd, inject, h.norm_dev, b.norm, b.act, hidden, m);
+    const up_codec: gguf.GgmlType = @fromBackingInt(@intCast(h.up.codec));
+    const can_fuse_down = m <= 8 and gpu.Gpu.isMultiCodec(h.down.codec) and (h.inject == null or gpu.Gpu.isMultiCodec(h.inject.?.codec));
+    if (can_fuse_down and up_codec == .q8_xe2 and g.rank == 256) {
+        try self.device.hcDownInjectSiluSmallM(h.down, h.inject, b.norm, b.act, b.low, inject, g.rank, if (h.inject != null) g.streams else 0, residual, m);
+        try self.device.hcUpReduceQ8SmallM(h.up, b.low, b.norm, out, xq_out, hidden, g.rank, m);
+        return;
+    }
     try self.device.gemmBatched(h.down, b.norm, b.act, m, residual, b.low, g.rank);
     if (h.inject) |w| try self.device.gemmBatched(w, b.norm, b.act, m, residual, inject, g.streams);
     try self.device.hcPrepareQ8Batched(b.low, inject, b.act, g.rank, g.streams, m);

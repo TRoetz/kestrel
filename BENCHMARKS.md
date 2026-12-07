@@ -1,6 +1,6 @@
 ﻿# Community Benchmarks & Hardware Compatibility
 
-Standardized results for **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS.kestrel` / `UD-IQ3_S.kestrel`)** using the built-in `4096 prompt + 128 decode` benchmark (**SealKV `K4V2`** default KV cache; auto `128K` context on 10 GB B570 or `262K` with `--kv k2v2`, `262K` on 12+ GB).
+Standardized results for **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS.kestrel` / `UD-IQ3_S.kestrel`)** using the built-in `16K prompt + 512 decode` benchmark (**SealKV `K4V4`** default KV cache; auto `128K` context on 10 GB B570, `192K` on 12+ GB).
 
 > [!NOTE]
 > **Built for 10–16 GB Intel Arc GPUs** (`Arc B570 10 GB`, `Arc B580 12 GB`, `Arc A770 16 GB`, `Arc Pro B50 16 GB`). On **24–32 GB cards** (`Arc Pro B60 / B65 / B70`) where the entire model fits in VRAM, use [nxtlvlyt/b-line](https://github.com/nxtlvlyt/b-line) instead.
@@ -25,7 +25,7 @@ Standardized results for **Qwen4-35B-A3B (`GSQ-RCO-IQ3_XXS.kestrel` / `UD-IQ3_S.
    ```powershell
    .\kestrel.exe pull
    ```
-2. Run the 15-second benchmark:
+2. Run the benchmark:
    ```powershell
    .\kestrel.exe bench
    ```

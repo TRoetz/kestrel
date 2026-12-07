@@ -6,11 +6,13 @@ const gpu = @import("gpu.zig");
 const tok = @import("tokenizer.zig");
 
 const Engine = @import("engine.zig").Engine;
+const lora_mod = @import("lora.zig");
 const sealkv = @import("sealkv.zig");
 const chat = @import("chat.zig");
 const generate = @import("generate.zig");
 const server = @import("server.zig");
 const bench_mod = @import("bench.zig");
+const update_check = @import("update_check.zig");
 
 const default_model = "";
 const default_ple = "";
@@ -50,12 +52,20 @@ const InstanceLock = struct {
     }
 };
 
+const auto_dflash_path = "models\\dflash2";
+const dflash_model_url = "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/model.safetensors";
+const dflash_config_url = "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/main/config.json";
+const dflash_model_bytes: u64 = 790_326_352;
+const dflash_config_bytes: u64 = 2_072;
+
 const PullFile = struct {
     name: []const u8,
     url: []const u8,
     expected_bytes: u64,
     label: []const u8,
     is_vision: bool = false,
+    is_pi_lora: bool = false,
+    is_dflash: bool = false,
 };
 
 const pull_files = [_]PullFile{
@@ -78,7 +88,51 @@ const pull_files = [_]PullFile{
         .label = "Vision encoder BF16 (~0.84 GiB)",
         .is_vision = true,
     },
+    .{
+        .name = lora_mod.pi_lora_filename,
+        .url = lora_mod.pi_lora_url,
+        .expected_bytes = lora_mod.pi_lora_expected_bytes,
+        .label = "Pi-Agent v2 LoRA F16 (~84.6 MiB)",
+        .is_pi_lora = true,
+    },
+    .{
+        .name = "dflash2\\config.json",
+        .url = dflash_config_url,
+        .expected_bytes = dflash_config_bytes,
+        .label = "DFlash2 draft config (~2 KiB)",
+        .is_dflash = true,
+    },
+    .{
+        .name = "dflash2\\model.safetensors",
+        .url = dflash_model_url,
+        .expected_bytes = dflash_model_bytes,
+        .label = "DFlash2 speculative draft BF16 (~754 MiB)",
+        .is_dflash = true,
+    },
 };
+
+fn downloadFile(io: std.Io, dest: []const u8, url: []const u8, expected_bytes: u64, label: []const u8) !void {
+    if (std.fs.path.dirname(dest)) |parent| {
+        if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st| {
+        if (expected_bytes > 0 and st.size == expected_bytes) return;
+    } else |_| {}
+    std.debug.print("[download] {s} -> {s}\n", .{ label, dest });
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "curl.exe", "-L", "-C", "-", "--fail", "--progress-bar", "-o", dest, url },
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| {
+            if (code != 0) {
+                std.debug.print("error: curl.exe exited with code {d} while downloading {s}\n", .{ code, dest });
+                return error.DownloadFailed;
+            }
+        },
+        else => return error.DownloadFailed,
+    }
+}
 
 fn fileExists(io: std.Io, path: []const u8) bool {
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;
@@ -88,17 +142,23 @@ fn fileExists(io: std.Io, path: []const u8) bool {
 fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io.Writer) !void {
     var dir: []const u8 = "models";
     var no_vision = false;
+    var want_pi_lora = false;
+    var want_dflash = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const k = args[i];
         if (eq(k, "--no-vision")) {
             no_vision = true;
+        } else if (eq(k, "--pi-lora")) {
+            want_pi_lora = true;
+        } else if (eq(k, "--dflash")) {
+            want_dflash = true;
         } else if (eq(k, "--dir")) {
             i += 1;
             if (i == args.len) return error.MissingOptionValue;
             dir = args[i];
         } else {
-            try out.print("Unknown pull option: {s}\nUsage: kestrel pull [--dir <path>] [--no-vision]\n", .{k});
+            try out.print("Unknown pull option: {s}\nUsage: kestrel pull [--dir <path>] [--no-vision] [--pi-lora] [--dflash]\n", .{k});
             try out.flush();
             return error.UnknownOption;
         }
@@ -109,6 +169,8 @@ fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, 
     var total_files: usize = 0;
     for (pull_files) |f| {
         if (no_vision and f.is_vision) continue;
+        if (f.is_pi_lora and !want_pi_lora) continue;
+        if (f.is_dflash and !want_dflash) continue;
         total_files += 1;
     }
 
@@ -118,9 +180,14 @@ fn pullModels(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, 
     var idx: usize = 0;
     for (pull_files) |f| {
         if (no_vision and f.is_vision) continue;
+        if (f.is_pi_lora and !want_pi_lora) continue;
+        if (f.is_dflash and !want_dflash) continue;
         idx += 1;
         const dest = try std.fs.path.join(alloc, &.{ dir, f.name });
         defer alloc.free(dest);
+        if (std.fs.path.dirname(dest)) |parent| {
+            if (parent.len > 0) try std.Io.Dir.cwd().createDirPath(io, parent);
+        }
 
         if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st| {
             if (f.expected_bytes > 0 and st.size == f.expected_bytes) {
@@ -178,10 +245,15 @@ const Options = struct {
     mmproj: ?[]const u8 = null,
     dflash: ?[]const u8 = null,
     dflash_k: usize = 4,
+    loras: [8][]const u8 = undefined,
+    n_loras: usize = 0,
+    pi_lora: bool = false,
+    pi_lora_scale: f32 = 1.0,
     context: ?usize = null,
     experts: usize = g.layers * g.experts,
     new_tokens: ?usize = null,
-    prompt_tokens: usize = 4096,
+    prompt_tokens: usize = bench_mod.default_prompt_tokens,
+    bench_full: bool = false,
     port: u16 = 8080,
     prompt: ?[]const u8 = null,
     raw: bool = false,
@@ -194,7 +266,7 @@ const Options = struct {
     l2_ram_gb: ?usize = null,
     vram_cap_mb: usize = 0,
     gpu_index: ?usize = null,
-    kv_mode: sealkv.Mode = .k4v2,
+    kv_mode: sealkv.Mode = .k4v4,
     profile: bool = false,
     batched_decode_opt: ?bool = null,
     top: usize = 10,
@@ -204,6 +276,7 @@ const Options = struct {
     top_k: ?usize = null,
     min_p: ?f32 = null,
     presence_penalty: ?f32 = null,
+    cjk_guard: ?tok.CjkGuard = null,
 
     fn parse(args: []const [:0]const u8) !Options {
         var opt: Options = .{};
@@ -230,11 +303,54 @@ const Options = struct {
                 opt.batched_decode_opt = true;
             } else if (eq(k, "--imm-decode")) {
                 opt.batched_decode_opt = false;
+            } else if (eq(k, "--no-cjk-guard")) {
+                opt.cjk_guard = .off;
+            } else if (eq(k, "--pi-lora")) {
+                opt.pi_lora = true;
+            } else if (eq(k, "--full")) {
+                opt.bench_full = true;
+            } else if (eq(k, "--16k")) {
+                opt.bench_full = false;
+                opt.prompt_tokens = 16384;
+            } else if (eq(k, "--32k")) {
+                opt.bench_full = false;
+                opt.prompt_tokens = 32768;
+            } else if (eq(k, "--64k")) {
+                opt.bench_full = false;
+                opt.prompt_tokens = 65536;
+            } else if (eq(k, "--128k")) {
+                opt.bench_full = false;
+                opt.prompt_tokens = 131072;
+            } else if (eq(k, "--dflash")) {
+                if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "--")) {
+                    i += 1;
+                    opt.dflash = args[i];
+                } else {
+                    opt.dflash = "auto";
+                }
             } else {
                 i += 1;
                 if (i == args.len) return error.MissingOptionValue;
                 const v = args[i];
-                if (eq(k, "--model")) opt.model = v else if (eq(k, "--ple")) opt.ple = v else if (eq(k, "--mmproj")) opt.mmproj = v else if (eq(k, "--dflash")) opt.dflash = v else if (eq(k, "--dflash-k")) opt.dflash_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--prompt")) opt.prompt = v else if (eq(k, "--prompt-tokens")) opt.prompt_tokens = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--ctx")) opt.context = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--tokens")) opt.new_tokens = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--expert-slots")) opt.experts = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--port")) opt.port = try std.fmt.parseInt(u16, v, 10) else if (eq(k, "--think-budget")) opt.think_budget = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--ram-cap")) opt.ram_cap_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--l2-ram-gb")) opt.l2_ram_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--vram-cap-mb")) opt.vram_cap_mb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--gpu")) opt.gpu_index = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--kv")) opt.kv_mode = try sealkv.Mode.parse(v) else if (eq(k, "--top")) opt.top = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--temp")) opt.temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--think-temp")) opt.think_temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-p")) opt.top_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-k")) opt.top_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--min-p")) opt.min_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--presence-penalty")) opt.presence_penalty = try std.fmt.parseFloat(f32, v) else return error.UnknownOption;
+                if (eq(k, "--model")) opt.model = v else if (eq(k, "--ple")) opt.ple = v else if (eq(k, "--mmproj")) opt.mmproj = v else if (eq(k, "--lora")) {
+                    if (opt.n_loras >= opt.loras.len) return error.TooManyLoras;
+                    opt.loras[opt.n_loras] = v;
+                    opt.n_loras += 1;
+                } else if (eq(k, "--pi-lora-scale")) {
+                    opt.pi_lora = true;
+                    opt.pi_lora_scale = try std.fmt.parseFloat(f32, v);
+                } else if (eq(k, "--dflash-k")) opt.dflash_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--prompt")) opt.prompt = v else if (eq(k, "--prompt-tokens")) {
+                    opt.bench_full = false;
+                    opt.prompt_tokens = try std.fmt.parseInt(usize, v, 10);
+                } else if (eq(k, "--preset")) {
+                    const pr = try bench_mod.Preset.parse(v);
+                    if (pr == .full) {
+                        opt.bench_full = true;
+                    } else {
+                        opt.bench_full = false;
+                        opt.prompt_tokens = pr.promptTokens();
+                    }
+                } else if (eq(k, "--ctx")) opt.context = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--tokens")) opt.new_tokens = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--expert-slots")) opt.experts = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--port")) opt.port = try std.fmt.parseInt(u16, v, 10) else if (eq(k, "--think-budget")) opt.think_budget = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--ram-cap")) opt.ram_cap_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--l2-ram-gb")) opt.l2_ram_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--vram-cap-mb")) opt.vram_cap_mb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--gpu")) opt.gpu_index = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--kv")) opt.kv_mode = try sealkv.Mode.parse(v) else if (eq(k, "--top")) opt.top = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--temp")) opt.temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--think-temp")) opt.think_temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-p")) opt.top_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-k")) opt.top_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--min-p")) opt.min_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--presence-penalty")) opt.presence_penalty = try std.fmt.parseFloat(f32, v) else if (eq(k, "--cjk-guard")) opt.cjk_guard = try tok.CjkGuard.parse(v) else return error.UnknownOption;
             }
         }
         return opt;
@@ -269,11 +385,46 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
         return error.MissingModelPath;
     }
     if ((eq(command, "run") or eq(command, "logits")) and opt.prompt == null) return error.MissingPrompt;
+    var lora_specs_buf: [9][]const u8 = undefined;
+    var n_lora_specs: usize = 0;
+    var pi_spec_owned: ?[]u8 = null;
+    defer if (pi_spec_owned) |p| alloc.free(p);
+    if (opt.pi_lora) {
+        if (!fileExists(io, lora_mod.pi_lora_path)) {
+            try downloadFile(io, lora_mod.pi_lora_path, lora_mod.pi_lora_url, lora_mod.pi_lora_expected_bytes, "Pi-Agent v2 LoRA F16 (~84.6 MiB)");
+        }
+        if (@abs(opt.pi_lora_scale - 1.0) > 1e-6) {
+            pi_spec_owned = try std.fmt.allocPrint(alloc, "{s}:{d:.4}", .{ lora_mod.pi_lora_path, opt.pi_lora_scale });
+            lora_specs_buf[n_lora_specs] = pi_spec_owned.?;
+        } else {
+            lora_specs_buf[n_lora_specs] = lora_mod.pi_lora_path;
+        }
+        n_lora_specs += 1;
+    }
+    for (opt.loras[0..opt.n_loras]) |ls| {
+        lora_specs_buf[n_lora_specs] = ls;
+        n_lora_specs += 1;
+    }
+
+    if (opt.dflash) |dfp| {
+        if (eq(dfp, "auto")) {
+            if (fileExists(io, auto_dflash_path ++ "\\model.safetensors")) {
+                opt.dflash = auto_dflash_path;
+            } else if (fileExists(io, "..\\dflash2\\model.safetensors")) {
+                opt.dflash = "..\\dflash2";
+            } else {
+                try downloadFile(io, auto_dflash_path ++ "\\config.json", dflash_config_url, dflash_config_bytes, "DFlash2 config");
+                try downloadFile(io, auto_dflash_path ++ "\\model.safetensors", dflash_model_url, dflash_model_bytes, "DFlash2 draft BF16 (~754 MiB)");
+                opt.dflash = auto_dflash_path;
+            }
+        }
+    }
+
     const lock = try InstanceLock.acquire();
     defer lock.release();
     const load_begin = std.Io.Clock.awake.now(io);
-    const reserve_df: usize = if (opt.dflash != null) 390 else 0;
-    const engine = try Engine.initEx(io, alloc, opt.model, opt.ple, opt.context, opt.experts, opt.pin, opt.usm, opt.l2_ram_gb, opt.vram_cap_mb, reserve_df, opt.gpu_index, opt.kv_mode);
+    const reserve_df: usize = if (opt.dflash != null) 260 else 0;
+    const engine = try Engine.initExLora(io, alloc, opt.model, opt.ple, opt.context, opt.experts, opt.pin, opt.usm, opt.l2_ram_gb, opt.vram_cap_mb, reserve_df, opt.gpu_index, opt.kv_mode, lora_specs_buf[0..n_lora_specs]);
     defer engine.deinit();
     engine.qsa_gpu = opt.gpu_qsa;
     engine.profile_detail = opt.profile;
@@ -286,6 +437,7 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
         .top_k = opt.top_k,
         .min_p = opt.min_p,
         .presence_penalty = opt.presence_penalty,
+        .cjk_guard = opt.cjk_guard,
     };
     engine.setRamCapGb(opt.ram_cap_gb);
     if (opt.mmproj) |mp| {
@@ -356,6 +508,36 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
         try cmp.report(out, "gpu vs macro ", engine.tokenizer.words, ref_logits, engine.logits, input.len);
         try cmp.report(out, "hyb vs macro ", engine.tokenizer.words, hyb_logits, engine.logits, input.len);
 
+        if (engine.dflash != null and input.len >= 8) {
+            // Test verifyBlock + commitVerify (including Split-K SealKV at >256 ctx and partial rollback!)
+            const prefix_len = input.len - 4;
+            const tail = input[prefix_len..];
+            try engine.reset();
+            try engine.forwardPrefillBatch(input[0..prefix_len], false);
+            try engine.verifyBlockFullLogits(tail);
+            const v_last = engine.verify_logits_host.?[3 * g.vocab ..][0..g.vocab];
+            try cmp.report(out, "gpu vs vblk  ", engine.tokenizer.words, ref_logits, v_last, input.len);
+
+            // Long-context (>300 tokens) Split-K SealKV verify + rollback parity test
+            var long_toks = try alloc.alloc(u32, 320);
+            defer alloc.free(long_toks);
+            for (0..long_toks.len) |idx| long_toks[idx] = input[idx % input.len];
+            try engine.reset();
+            try engine.forwardPrefillBatch(long_toks[0..314], false);
+            for (long_toks[314..317], 0..) |tid, k| try engine.forward(tid, k == 2);
+            const ref_long = try alloc.dupe(f32, engine.logits);
+            defer alloc.free(ref_long);
+
+            // Verify 4 tokens [314..318], commit only 2 [314,315] (forces GDN+PLE rollback + SealKV partial commit), then verify [316]
+            try engine.reset();
+            try engine.forwardPrefillBatch(long_toks[0..314], false);
+            try engine.verifyBlockFullLogits(long_toks[314..318]);
+            try engine.commitVerify(2, 4, 314, long_toks[314..318]);
+            try engine.verifyBlockFullLogits(long_toks[316..320]);
+            const got_long = engine.verify_logits_host.?[0..g.vocab];
+            try cmp.report(out, "splitk+rb    ", engine.tokenizer.words, ref_long, got_long, 317);
+        }
+
         const d_gpu = try engine.runSingleDiag(input, false);
         const d_hyb = try engine.runSingleDiag(input, true);
         const cos_fn = struct {
@@ -378,6 +560,7 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
         return;
     }
     if (eq(command, "serve")) {
+        update_check.spawnAsync(io, bench_mod.version);
         try engine.preloadExperts();
         return server.serve(io, alloc, engine, opt.port);
     }
@@ -402,7 +585,11 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
         return;
     }
     if (eq(command, "bench")) {
-        return bench_mod.run(io, engine, alloc, opt.prompt_tokens, opt.new_tokens orelse 128, out);
+        const dec_toks = opt.new_tokens orelse bench_mod.default_decode_tokens;
+        if (opt.bench_full) {
+            return bench_mod.runFull(io, engine, alloc, dec_toks, out);
+        }
+        return bench_mod.run(io, engine, alloc, opt.prompt_tokens, dec_toks, out);
     }
     if (engine.all_experts_resident) try engine.preloadExperts();
     const text = opt.prompt orelse return error.MissingPrompt;
@@ -424,6 +611,8 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
     if (opt.top_k) |v| run_cfg.top_k = v;
     if (opt.min_p) |v| run_cfg.min_p = v;
     if (opt.presence_penalty) |v| run_cfg.presence_penalty = v;
+    run_cfg.cjk_guard = opt.cjk_guard orelse .auto;
+    if (run_cfg.cjk_guard == .auto) run_cfg.ban_cjk = !tok.textRequestsCjk(text);
     const result = try generate.runEx(io, engine, alloc, input, opt.new_tokens orelse 32, run_cfg, null);
     defer result.deinit(alloc);
     try out.print("{s}\n", .{result.text});
@@ -525,11 +714,13 @@ pub fn main(init: std.process.Init) !void {
         try out.writeAll(
             "kestrel — Native Intel Arc (Level Zero / Xe2) + AVX2 engine for Qwen4-35B-A3B\n\n" ++
                 "Commands:\n" ++
-                "  pull [--dir <path>] [--no-vision]               Download pre-packed model + PLE + vision into .\\models\\\n" ++
+                "  pull [--dir <path>] [--no-vision] [--pi-lora] [--dflash]\n" ++
+                "                                                  Download pre-packed model + PLE + vision (+ optional LoRA / DFlash2)\n" ++
                 "  serve [--model <pack> --ple <ple>] [options]    Start OpenAI-compatible HTTP/SSE server (auto-uses .\\models\\)\n" ++
                 "  run   [--model <pack> --ple <ple>] --prompt <t> Single-shot CLI generation\n" ++
                 "  verify [--model <pack> --ple <ple>]             Verify GPU vs CPU math parity\n" ++
-                "  bench [--prompt-tokens 4096] [--tokens 128]     Standard hardware benchmark (saves to BENCHMARKS.md)\n" ++
+                "  bench [--16k|--32k|--64k|--128k|--full] [--preset <16k|32k|64k|128k|full>] [--tokens 512]\n" ++
+                "                                                  Hardware benchmark (default: 16K prompt + 512 decode; saves to BENCHMARKS.md)\n" ++
                 "  pack <trunk.gguf> <ple.gguf> <out.kestrel> [--experts q4|q8|keep] [--lora <lora.gguf>[:scale]]\n" ++
                 "                                                  Pack GGUF for Xe2/ACM + Direct I/O (default MSE-refined q4)\n" ++
                 "  apply-lora <trunk.gguf> <pack.kestrel> <lora.gguf>[:scale]\n" ++
@@ -538,8 +729,8 @@ pub fn main(init: std.process.Init) !void {
                 "  syncbench --model <pack> --ple <ple>            Per-matrix bandwidth microbenchmark\n\n" ++
                 "Common Options (serve / run):\n" ++
                 "  --mmproj <mmproj-BF16.gguf>  Enable GPU-accelerated 768px Vision encoder (auto-detected in .\\models\\)\n" ++
-                "  --ctx <tokens>               Context window (auto: 131072 on 10 GB B570, 262144 on 12+ GB or --kv k2v2)\n" ++
-                "  --kv <k4v2|k2v2|k4v4>        SealKV CPTC KV cache mode (default: k4v2; k2v2 saves ~690 MiB VRAM @ 256K)\n" ++
+                "  --ctx <tokens>               Context window (auto: 131072 on 10 GB B570, 196608 [192K] on 12+ GB or --kv k2v2)\n" ++
+                "  --kv <k4v4|k4v2|k2v2>        SealKV CPTC KV cache mode (default: k4v4 for best quality; k4v2/k2v2 save VRAM)\n" ++
                 "  --gpu <index>                Select Intel GPU index from `kestrel probe` (default auto discrete)\n" ++
                 "  --vram-cap-mb <MiB>          WDDM VRAM cap (0 = auto-scaled to GPU VRAM)\n" ++
                 "  --l2-ram-gb <GiB>            Max RAM for L2 expert cache (auto: 16 on 10 GB, 14 on 12+ GB)\n" ++
@@ -547,7 +738,13 @@ pub fn main(init: std.process.Init) !void {
                 "  --port <port>                HTTP listen port (default 8080)\n" ++
                 "  --profile                    Print per-op decode & prefill timing\n" ++
                 "  --temp / --think-temp / --top-p / --top-k / --min-p / --presence-penalty\n" ++
-                "                               Override sampling (thinking defaults: 0.9 in <think>, 0.6 output)\n",
+                "                               Override sampling (thinking defaults: 0.9 in <think>, 0.6 output)\n" ++
+                "  --cjk-guard <auto|on|off>    Hard sampler-side Hanzi/CJK bleed guard (default: auto; --no-cjk-guard = off)\n" ++
+                "  --lora <path>[:scale]        Dynamically merge a GGUF or PEFT safetensors LoRA in VRAM (0% decode overhead; repeatable)\n" ++
+                "  --pi-lora                    Enable default Qwen4-35B-A3B Pi-Agent v2 LoRA (auto-downloads 85 MiB if missing)\n" ++
+                "  --pi-lora-scale <float>      Enable Pi-Agent v2 LoRA with custom scale (default 1.0)\n" ++
+                "  --dflash [dir|safetensors]   Enable DFlash2 lossless speculative decoding (auto-uses/downloads models\\dflash2)\n" ++
+                "  --dflash-k <2..8>            DFlash2 block verification width (default 4; 4–6 recommended on 12 GB, 8 on 24+ GB)\n",
         );
         try out.flush();
         if (!std.mem.eql(u8, command, "help") and !std.mem.eql(u8, command, "--help") and !std.mem.eql(u8, command, "-h"))
@@ -566,12 +763,15 @@ test {
     _ = @import("kvq.zig");
     _ = @import("sealkv.zig");
     _ = @import("pack.zig");
+    _ = @import("lora.zig");
+    _ = @import("update_check.zig");
     _ = @import("quant_cpu.zig");
     _ = @import("generate.zig");
     _ = @import("gpu.zig");
     _ = @import("engine.zig");
     _ = @import("tokenizer.zig");
     _ = @import("chat.zig");
+    _ = @import("server.zig");
     _ = @import("stream_parser.zig");
     _ = @import("ops.zig");
     _ = @import("sparse.zig");

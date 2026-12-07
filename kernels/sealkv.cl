@@ -1349,15 +1349,21 @@ SG16 kernel void sealkv_decode_splitk_sg16(
 
     if (s2_a < s2_b) {
         float m_prune = m;
-        if (s1_a >= s1_b && total_rows >= 4) {
+        if (s1_a >= s1_b && total_rows >= 384) {
             global const half* sk = sink_k + (ulong)kv * 128 * 256;
+            global const half* rk = ring_k + (ulong)kv * 256 * 256;
             if (sg < 4) {
                 const ulong off = (ulong)sg * 256 + (ulong)d0;
                 ((__local uint4*)(&kv_slm[sg][d0]))[0] = ((global const uint4*)(sk + off))[0];
                 ((__local uint4*)(&kv_slm[sg][d0 + 8]))[0] = ((global const uint4*)(sk + off + 8))[0];
+            } else {
+                const int r_rec = pos - 3 + (sg - 4);
+                const ulong off = (ulong)((r_rec - 128) & 255) * 256 + (ulong)d0;
+                ((__local uint4*)(&kv_slm[sg][d0]))[0] = ((global const uint4*)(rk + off))[0];
+                ((__local uint4*)(&kv_slm[sg][d0 + 8]))[0] = ((global const uint4*)(rk + off + 8))[0];
             }
             barrier(CLK_LOCAL_MEM_FENCE);
-            for (int ti = 0; ti < 4; ++ti) {
+            for (int ti = 0; ti < 8; ++ti) {
                 const float8 k0 = convert_float8(as_half8(((__local const uint4*)(&kv_slm[ti][d0]))[0]));
                 const float8 k1 = convert_float8(as_half8(((__local const uint4*)(&kv_slm[ti][d0 + 8]))[0]));
                 const float8 p = fma(k0, q0, k1 * q1);
@@ -1572,6 +1578,83 @@ SG16 kernel void sealkv_lse_merge_gate_sg16(
         const int b2 = intel_sub_group_shuffle(q1, base + 2);
         const int b3 = intel_sub_group_shuffle(q1, base + 3);
         global ActQ8_32* dst = xq + h * 8 + b;
+        if (lane < 4) {
+            dst->q[lane] = pack4_s8(a0, a1, a2, a3);
+            dst->q[lane + 4] = pack4_s8(b0, b1, b2, b3);
+        }
+    if (lane == 0) {
+        dst->d = d;
+        dst->s = d * (float)qsum;
+    }
+    }
+}
+
+// Batched Merge Split-K LSE terms + Inverse RHT + Sigmoid Gate + fused ActQ8_32 quantization
+// Grid: (16 query heads, T verify tokens), local_size = 16
+SG16 kernel void sealkv_lse_merge_gate_batched_sg16(
+    global const float* terms_out,
+    global const float* terms_peak,
+    global const float* terms_mass,
+    int n_terms,
+    global const float* rht_signs,
+    global const float* gate,
+    global float* out,
+    global ActQ8_32* xq)
+{
+    __local float y_slm[256];
+    const int h = (int)get_group_id(0);
+    const int H = (int)get_num_groups(0);
+    const int m_idx = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    const int d0 = lane * 16;
+    const int base_t = m_idx * n_terms;
+
+    float best = -INFINITY;
+    for (int t = 0; t < n_terms; ++t) best = fmax(best, terms_peak[(base_t + t) * H + h]);
+    float acc[16];
+    for (int j = 0; j < 16; ++j) acc[j] = 0.0f;
+    float mass = 0.0f;
+    for (int t = 0; t < n_terms; ++t) {
+        const float mt = terms_mass[(base_t + t) * H + h];
+        if (mt <= 0.0f) continue;
+        const float dp = terms_peak[(base_t + t) * H + h] - best;
+        if (dp < -20.0f) continue;
+        const float w = native_exp(dp);
+        mass += mt * w;
+        global const float* src = terms_out + (ulong)((base_t + t) * H + h) * 256 + d0;
+        for (int j = 0; j < 16; ++j) acc[j] = fma(src[j], w, acc[j]);
+    }
+    const float inv = (mass > 0.0f) ? (1.0f / mass) : 0.0f;
+    for (int j = 0; j < 16; ++j) acc[j] *= inv;
+
+    fwht256_sg16(acc, lane);
+    const ulong tok_h = (ulong)m_idx * (ulong)H + (ulong)h;
+    for (int j = 0; j < 16; ++j) {
+        const int d = d0 + j;
+        const float v = (acc[j] * rht_signs[d]) / (1.0f + exp(-gate[tok_h * 256 + d]));
+        out[tok_h * 256 + d] = v;
+        y_slm[d] = v;
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    for (int b = 0; b < 8; ++b) {
+        const float v0 = y_slm[b * 32 + lane];
+        const float v1 = y_slm[b * 32 + lane + 16];
+        const float amax = sub_group_reduce_max(fmax(fabs(v0), fabs(v1)));
+        const float d = amax * (1.0f / 127.0f);
+        const float qinv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = clamp((int)rint(v0 * qinv), -127, 127);
+        const int q1 = clamp((int)rint(v1 * qinv), -127, 127);
+        const int qsum = sub_group_reduce_add(q0 + q1);
+        const int base = (lane & 3) * 4;
+        const int a0 = intel_sub_group_shuffle(q0, base + 0);
+        const int a1 = intel_sub_group_shuffle(q0, base + 1);
+        const int a2 = intel_sub_group_shuffle(q0, base + 2);
+        const int a3 = intel_sub_group_shuffle(q0, base + 3);
+        const int b0 = intel_sub_group_shuffle(q1, base + 0);
+        const int b1 = intel_sub_group_shuffle(q1, base + 1);
+        const int b2 = intel_sub_group_shuffle(q1, base + 2);
+        const int b3 = intel_sub_group_shuffle(q1, base + 3);
+        global ActQ8_32* dst = xq + tok_h * 8 + b;
         if (lane < 4) {
             dst->q[lane] = pack4_s8(a0, a1, a2, a3);
             dst->q[lane + 4] = pack4_s8(b0, b1, b2, b3);
@@ -1934,6 +2017,263 @@ SG16 kernel void sealkv_causal_prefill_sg16(
     DO_EPILOGUE(6, s6, sm6)
     DO_EPILOGUE(7, s7, sm7)
     #undef DO_EPILOGUE
+}
+
+// Xe2 Split-K Hardware XMX FP16 SealKV Verify Attention (T <= 8 speculative tokens):
+// Grid: (kv_heads=2, split_k), local_size=256. Amortizes 1x KV read + CPTC decode across all T tokens
+// while saturating all Xe-cores across 4K..256K context!
+SG16 kernel void sealkv_verify_splitk_sg16(
+    global const half* sink_k, global const half* sink_v,
+    global const half* ring_k, global const half* ring_v,
+    global const uchar* k_codes, global const uchar* v_codes,
+    global const half* k_scales, global const half* v_scales,
+    global const uchar* k_mean_u, global const half* k_mean_s,
+    global const uchar* v_mean_u, global const half* v_mean_s,
+    global const half* stage_k, global const half* stage_v,
+    global const float* codebook,
+    global const float* q,
+    int stage_pos0, int old_M, int max_sealed_rows, int max_blocks,
+    int bits_k, int bits_v, int T, int stage_stride, int split_k,
+    global float* terms_out, global float* terms_peak, global float* terms_mass)
+{
+    __local short8 q_slm[8][256];
+    __local half k_slm[16][272];
+    __local half vt_slm[256][16];
+    __local float s_slm[8][8][16];
+    __local half cb_slm[1024];
+
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;   // 0..15
+    const int lane = lid & 15; // 0..15
+    const int qh = sg >> 1;    // 0..7
+    const int dh = sg & 1;     // 0..1
+    const int d_base = dh << 7;
+    const int kv = (int)get_group_id(0);
+    const int sp = (int)get_group_id(1);
+    const int h = kv * 8 + qh;
+    const int nt = min(8, T);
+    const int d0 = lane * 16;
+
+    const int total_rows = stage_pos0 + nt;
+    const int r_start = sealkv_split_boundary(total_rows, old_M, sp, split_k);
+    const int r_end = sealkv_split_boundary(total_rows, old_M, sp + 1, split_k);
+
+    if (r_start >= r_end) {
+        if (dh == 0 && lane == 0) {
+            for (int mi = 0; mi < nt; ++mi) {
+                const int slot = (mi * split_k + sp) * 16 + h;
+                terms_peak[slot] = -INFINITY;
+                terms_mass[slot] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const int seal_lo = max(r_start, 128);
+    const int seal_hi = min(r_end, old_M);
+    if (seal_hi > seal_lo) {
+        for (int i = lid; i < 1024; i += 256) cb_slm[i] = (half)codebook[i];
+    }
+
+    for (int kb = 0; kb < 8; ++kb) {
+        const int d_idx = d_base + (kb << 4) + lane;
+        short8 qv = (short8)(0);
+        if (0 < nt) qv.s0 = as_short((half)(q[(0ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        if (1 < nt) qv.s1 = as_short((half)(q[(1ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        if (2 < nt) qv.s2 = as_short((half)(q[(2ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        if (3 < nt) qv.s3 = as_short((half)(q[(3ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        if (4 < nt) qv.s4 = as_short((half)(q[(4ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        if (5 < nt) qv.s5 = as_short((half)(q[(5ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        if (6 < nt) qv.s6 = as_short((half)(q[(6ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        if (7 < nt) qv.s7 = as_short((half)(q[(7ul * 16 + h) * 256 + d_idx] * 0.0625f));
+        q_slm[qh][d_idx] = qv;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+    float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY, mx3 = -INFINITY;
+    float mx4 = -INFINITY, mx5 = -INFINITY, mx6 = -INFINITY, mx7 = -INFINITY;
+    float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f;
+    float sm4 = 0.0f, sm5 = 0.0f, sm6 = 0.0f, sm7 = 0.0f;
+
+    #define VDO_ROW_SM(M_IDX, SFIELD, MX, SM, R_CNT, MASK_CAUSAL, KEY_BASE) { \
+        const bool ok = (lane < (R_CNT)) && (!(MASK_CAUSAL) || ((KEY_BASE) + lane <= (M_IDX))); \
+        const float sc = ok ? s_slm[qh][M_IDX][lane] : -INFINITY; \
+        const float bmax = sub_group_reduce_max(sc); \
+        const float nm = fmax((MX), bmax); \
+        const float alpha = ((MX) == -INFINITY || nm == -INFINITY) ? 0.0f : native_exp((MX) - nm); \
+        const float pv = (ok && nm != -INFINITY) ? native_exp(sc - nm) : 0.0f; \
+        (SM) = (SM) * alpha + sub_group_reduce_add(pv); \
+        (MX) = nm; \
+        p_mat.SFIELD = as_short((half)pv); \
+        o0.SFIELD *= alpha; o1.SFIELD *= alpha; o2.SFIELD *= alpha; o3.SFIELD *= alpha; \
+        o4.SFIELD *= alpha; o5.SFIELD *= alpha; o6.SFIELD *= alpha; o7.SFIELD *= alpha; \
+    }
+
+    #define VDO_PV(DB, OACC) { \
+        const int8 b_v = *((__local const int8*)(&vt_slm[d_base + ((DB) << 4) + lane][0])); \
+        (OACC) = intel_sub_group_f16_f16_matrix_mad_k16(p_mat, b_v, (OACC)); \
+    }
+
+    #define VXMX_ATTN_STEP(R_CNT, MASK_CAUSAL, KEY_BASE) { \
+        float8 spv = (float8)(0.0f); \
+        for (int kb = 0; kb < 8; ++kb) { \
+            const int d_off = d_base + (kb << 4); \
+            const int8 b_k = *((__local const int8*)(&k_slm[lane][d_off])); \
+            const short8 a_q = q_slm[qh][d_off + lane]; \
+            spv = intel_sub_group_f16_f16_matrix_mad_k16(a_q, b_k, spv); \
+        } \
+        if (dh == 0) { \
+            s_slm[qh][0][lane] = spv.s0; s_slm[qh][1][lane] = spv.s1; \
+            s_slm[qh][2][lane] = spv.s2; s_slm[qh][3][lane] = spv.s3; \
+            s_slm[qh][4][lane] = spv.s4; s_slm[qh][5][lane] = spv.s5; \
+            s_slm[qh][6][lane] = spv.s6; s_slm[qh][7][lane] = spv.s7; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (dh == 1) { \
+            s_slm[qh][0][lane] += spv.s0; s_slm[qh][1][lane] += spv.s1; \
+            s_slm[qh][2][lane] += spv.s2; s_slm[qh][3][lane] += spv.s3; \
+            s_slm[qh][4][lane] += spv.s4; s_slm[qh][5][lane] += spv.s5; \
+            s_slm[qh][6][lane] += spv.s6; s_slm[qh][7][lane] += spv.s7; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        short8 p_mat; \
+        VDO_ROW_SM(0, s0, mx0, sm0, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM(1, s1, mx1, sm1, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM(2, s2, mx2, sm2, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM(3, s3, mx3, sm3, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM(4, s4, mx4, sm4, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM(5, s5, mx5, sm5, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM(6, s6, mx6, sm6, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM(7, s7, mx7, sm7, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_PV(0, o0) VDO_PV(1, o1) VDO_PV(2, o2) VDO_PV(3, o3) \
+        VDO_PV(4, o4) VDO_PV(5, o5) VDO_PV(6, o6) VDO_PV(7, o7) \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    }
+
+    #define VLOAD_DENSE_KV16(K_PTR, V_PTR, VALID) { \
+        if (VALID) { \
+            const half8 k0 = vload8(0, (K_PTR)); \
+            const half8 k1 = vload8(0, (K_PTR) + 8); \
+            vstore8(k0, 0, &k_slm[sg][d0]); \
+            vstore8(k1, 0, &k_slm[sg][d0 + 8]); \
+            const half8 v0 = vload8(0, (V_PTR)); \
+            const half8 v1 = vload8(0, (V_PTR) + 8); \
+            vt_slm[d0 + 0][sg] = v0.s0; vt_slm[d0 + 1][sg] = v0.s1; vt_slm[d0 + 2][sg] = v0.s2; vt_slm[d0 + 3][sg] = v0.s3; \
+            vt_slm[d0 + 4][sg] = v0.s4; vt_slm[d0 + 5][sg] = v0.s5; vt_slm[d0 + 6][sg] = v0.s6; vt_slm[d0 + 7][sg] = v0.s7; \
+            vt_slm[d0 + 8][sg] = v1.s0; vt_slm[d0 + 9][sg] = v1.s1; vt_slm[d0 + 10][sg] = v1.s2; vt_slm[d0 + 11][sg] = v1.s3; \
+            vt_slm[d0 + 12][sg] = v1.s4; vt_slm[d0 + 13][sg] = v1.s5; vt_slm[d0 + 14][sg] = v1.s6; vt_slm[d0 + 15][sg] = v1.s7; \
+        } else { \
+            for (int j = 0; j < 16; ++j) vt_slm[d0 + j][sg] = (half)0.0f; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    }
+
+    // 1. Sink: [r_start, min(r_end, min(128, stage_pos0)))
+    const int sink_lo = r_start;
+    const int sink_hi = min(r_end, min(128, stage_pos0));
+    if (sink_hi > sink_lo) {
+        global const half* sk = sink_k + (ulong)kv * 128 * 256;
+        global const half* sv = sink_v + (ulong)kv * 128 * 256;
+        for (int r0 = sink_lo; r0 < sink_hi; r0 += 16) {
+            const int r_cnt = min(16, sink_hi - r0);
+            const ulong off = (ulong)(r0 + sg) * 256 + (ulong)d0;
+            VLOAD_DENSE_KV16(sk + off, sv + off, sg < r_cnt)
+            VXMX_ATTN_STEP(r_cnt, false, 0)
+        }
+    }
+
+    // 2. Sealed CPTC: [max(r_start, 128), min(r_end, old_M))
+    if (seal_hi > seal_lo) {
+        const ulong k_row_bytes = (bits_k == 4) ? 128ul : 64ul;
+        const ulong v_row_bytes = (bits_v == 4) ? 128ul : 64ul;
+        global const uchar* kc_base = k_codes + (ulong)kv * (ulong)max_sealed_rows * k_row_bytes;
+        global const uchar* vc_base = v_codes + (ulong)kv * (ulong)max_sealed_rows * v_row_bytes;
+        global const half* ks_base = k_scales + (ulong)kv * (ulong)max_sealed_rows;
+        global const half* vs_base = v_scales + (ulong)kv * (ulong)max_sealed_rows;
+        global const uchar* kmu_base = k_mean_u + (ulong)kv * (ulong)max_blocks * 128;
+        global const half* kms_base = k_mean_s + (ulong)kv * (ulong)max_blocks;
+        global const uchar* vmu_base = v_mean_u + (ulong)kv * (ulong)max_blocks * 128;
+        global const half* vms_base = v_mean_s + (ulong)kv * (ulong)max_blocks;
+
+        for (int r0 = seal_lo; r0 < seal_hi; r0 += 16) {
+            const int r_cnt = min(16, seal_hi - r0);
+            if (sg < r_cnt) {
+                const int sr = (r0 - 128) + sg;
+                const int blk = sr >> 4;
+                if (bits_k == 4) cptc_decode_row_to_slm_b4(kc_base + (ulong)sr * 128, (float)ks_base[sr], kmu_base + (ulong)blk * 128, (float)kms_base[blk], lane, cb_slm, k_slm[sg]);
+                else cptc_decode_row_to_slm_b2(kc_base + (ulong)sr * 64, (float)ks_base[sr], kmu_base + (ulong)blk * 128, (float)kms_base[blk], lane, cb_slm, k_slm[sg]);
+                if (bits_v == 4) cptc_decode_row_to_vt_slm_b4(vc_base + (ulong)sr * 128, (float)vs_base[sr], vmu_base + (ulong)blk * 128, (float)vms_base[blk], lane, cb_slm, vt_slm, sg);
+                else cptc_decode_row_to_vt_slm_b2(vc_base + (ulong)sr * 64, (float)vs_base[sr], vmu_base + (ulong)blk * 128, (float)vms_base[blk], lane, cb_slm, vt_slm, sg);
+            } else {
+                for (int j = 0; j < 16; ++j) vt_slm[d0 + j][sg] = (half)0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            VXMX_ATTN_STEP(r_cnt, false, 0)
+        }
+    }
+
+    // 3. Ring: [max(r_start, old_M), min(r_end, stage_pos0))
+    const int ring_lo = max(r_start, old_M);
+    const int ring_hi = min(r_end, stage_pos0);
+    if (ring_hi > ring_lo) {
+        global const half* rk = ring_k + (ulong)kv * 256 * 256;
+        global const half* rv = ring_v + (ulong)kv * 256 * 256;
+        for (int r0 = ring_lo; r0 < ring_hi; r0 += 16) {
+            const int r_cnt = min(16, ring_hi - r0);
+            const ulong slot = (ulong)((r0 + sg - 128) & 255);
+            const ulong off = slot * 256 + (ulong)d0;
+            VLOAD_DENSE_KV16(rk + off, rv + off, sg < r_cnt)
+            VXMX_ATTN_STEP(r_cnt, false, 0)
+        }
+    }
+
+    // 4. Stage: [max(r_start, stage_pos0), min(r_end, stage_pos0 + nt)) with causal mask
+    const int st_lo = max(r_start, stage_pos0) - stage_pos0;
+    const int st_hi = min(r_end, stage_pos0 + nt) - stage_pos0;
+    if (st_hi > st_lo) {
+        global const half* stk = stage_k + (ulong)kv * (ulong)stage_stride * 256;
+        global const half* stv = stage_v + (ulong)kv * (ulong)stage_stride * 256;
+        const int s_cnt = st_hi - st_lo;
+        const ulong off = (ulong)(st_lo + sg) * 256 + (ulong)d0;
+        VLOAD_DENSE_KV16(stk + off, stv + off, sg < s_cnt)
+        VXMX_ATTN_STEP(s_cnt, true, st_lo)
+    }
+
+    #undef VLOAD_DENSE_KV16
+    #undef VXMX_ATTN_STEP
+    #undef VDO_PV
+    #undef VDO_ROW_SM
+
+    // Store unnormalized partial terms for each token mi < nt
+    #define VSTORE_TERM(M_IDX, SFIELD, MX, SM) \
+        if ((M_IDX) < nt) { \
+            const int slot = ((M_IDX) * split_k + sp) * 16 + h; \
+            global float* dst = terms_out + (ulong)slot * 256 + d_base; \
+            dst[  0 + lane] = o0.SFIELD; \
+            dst[ 16 + lane] = o1.SFIELD; \
+            dst[ 32 + lane] = o2.SFIELD; \
+            dst[ 48 + lane] = o3.SFIELD; \
+            dst[ 64 + lane] = o4.SFIELD; \
+            dst[ 80 + lane] = o5.SFIELD; \
+            dst[ 96 + lane] = o6.SFIELD; \
+            dst[112 + lane] = o7.SFIELD; \
+            if (dh == 0 && lane == 0) { \
+                terms_peak[slot] = (MX); \
+                terms_mass[slot] = (SM); \
+            } \
+        }
+
+    VSTORE_TERM(0, s0, mx0, sm0)
+    VSTORE_TERM(1, s1, mx1, sm1)
+    VSTORE_TERM(2, s2, mx2, sm2)
+    VSTORE_TERM(3, s3, mx3, sm3)
+    VSTORE_TERM(4, s4, mx4, sm4)
+    VSTORE_TERM(5, s5, mx5, sm5)
+    VSTORE_TERM(6, s6, mx6, sm6)
+    VSTORE_TERM(7, s7, mx7, sm7)
+    #undef VSTORE_TERM
 }
 #else
 // Alchemist (ACM) SIMD8 Hardware XMX FP16 FlashAttention-2 for SealKV Causal Prefill!
@@ -2366,5 +2706,278 @@ XMX_SG kernel void sealkv_causal_prefill_sg16(
     DO_EPILOGUE_ACM(6, s6, sm6)
     DO_EPILOGUE_ACM(7, s7, sm7)
     #undef DO_EPILOGUE_ACM
+}
+
+XMX_SG kernel void sealkv_verify_splitk_sg16(
+    global const half* sink_k, global const half* sink_v,
+    global const half* ring_k, global const half* ring_v,
+    global const uchar* k_codes, global const uchar* v_codes,
+    global const half* k_scales, global const half* v_scales,
+    global const uchar* k_mean_u, global const half* k_mean_s,
+    global const uchar* v_mean_u, global const half* v_mean_s,
+    global const half* stage_k, global const half* stage_v,
+    global const float* codebook,
+    global const float* q,
+    int stage_pos0, int old_M, int max_sealed_rows, int max_blocks,
+    int bits_k, int bits_v, int T, int stage_stride, int split_k,
+    global float* terms_out, global float* terms_peak, global float* terms_mass)
+{
+    __local int8 q_slm[8][128];
+    __local half k_slm[16][272];
+    __local half vt_slm[256][16];
+    __local float s_slm[8][2][8][16];
+    __local half cb_slm[1024];
+
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 3;
+    const int lane = lid & 7;
+    const int qh = sg >> 2;
+    const int dq = sg & 3;
+    const int d_base = dq << 6;
+    const int kv = (int)get_group_id(0);
+    const int sp = (int)get_group_id(1);
+    const int nt = min(8, T);
+    const int h = kv * 8 + qh;
+
+    const int kv_row = sg >> 1;
+    const int kv_half = sg & 1;
+    const int ld_d0 = (kv_half << 7) + (lane << 4);
+
+    const int total_rows = stage_pos0 + nt;
+    const int r_start = sealkv_split_boundary(total_rows, old_M, sp, split_k);
+    const int r_end = sealkv_split_boundary(total_rows, old_M, sp + 1, split_k);
+
+    if (r_start >= r_end) {
+        if (dq == 0 && lane == 0) {
+            for (int mi = 0; mi < nt; ++mi) {
+                const int slot = (mi * split_k + sp) * 16 + h;
+                terms_peak[slot] = -INFINITY;
+                terms_mass[slot] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const int seal_lo = max(r_start, 128);
+    const int seal_hi = min(r_end, old_M);
+    if (seal_hi > seal_lo) {
+        for (int i = lid; i < 1024; i += 256) cb_slm[i] = (half)codebook[i];
+    }
+
+    for (int kp = 0; kp < 4; ++kp) {
+        const int pair_idx = (d_base >> 1) + (kp << 3) + lane;
+        const int d_idx = pair_idx << 1;
+        int8 qv = (int8)(0);
+        #define VLD_QPAIR(M_IDX, FIELD) if ((M_IDX) < nt) { \
+            const ulong qo = ((ulong)(M_IDX) * 16 + h) * 256 + (ulong)d_idx; \
+            qv.FIELD = as_int((half2)((half)(q[qo] * 0.0625f), (half)(q[qo + 1] * 0.0625f))); \
+        }
+        VLD_QPAIR(0, s0) VLD_QPAIR(1, s1) VLD_QPAIR(2, s2) VLD_QPAIR(3, s3)
+        VLD_QPAIR(4, s4) VLD_QPAIR(5, s5) VLD_QPAIR(6, s6) VLD_QPAIR(7, s7)
+        #undef VLD_QPAIR
+        q_slm[qh][pair_idx] = qv;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
+    float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
+    float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY, mx3 = -INFINITY;
+    float mx4 = -INFINITY, mx5 = -INFINITY, mx6 = -INFINITY, mx7 = -INFINITY;
+    float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f;
+    float sm4 = 0.0f, sm5 = 0.0f, sm6 = 0.0f, sm7 = 0.0f;
+
+    #define VDO_ROW_SM_ACM(M_IDX, SFIELD, MX, SM, R_CNT, MASK_CAUSAL, KEY_BASE) { \
+        const int k0 = lane << 1; \
+        const int k1 = k0 + 1; \
+        const bool ok0 = (k0 < (R_CNT)) && (!(MASK_CAUSAL) || ((KEY_BASE) + k0 <= (M_IDX))); \
+        const bool ok1 = (k1 < (R_CNT)) && (!(MASK_CAUSAL) || ((KEY_BASE) + k1 <= (M_IDX))); \
+        const float sc0 = ok0 ? (s_slm[qh][0][M_IDX][k0] + s_slm[qh][1][M_IDX][k0]) : -INFINITY; \
+        const float sc1 = ok1 ? (s_slm[qh][0][M_IDX][k1] + s_slm[qh][1][M_IDX][k1]) : -INFINITY; \
+        const float bmax = sub_group_reduce_max(fmax(sc0, sc1)); \
+        const float nm = fmax((MX), bmax); \
+        const float alpha = ((MX) == -INFINITY || nm == -INFINITY) ? 0.0f : native_exp((MX) - nm); \
+        const float pv0 = (ok0 && nm != -INFINITY) ? native_exp(sc0 - nm) : 0.0f; \
+        const float pv1 = (ok1 && nm != -INFINITY) ? native_exp(sc1 - nm) : 0.0f; \
+        (SM) = (SM) * alpha + sub_group_reduce_add(pv0 + pv1); \
+        (MX) = nm; \
+        p_mat.SFIELD = as_int((half2)((half)pv0, (half)pv1)); \
+        o0.SFIELD *= alpha; o1.SFIELD *= alpha; o2.SFIELD *= alpha; o3.SFIELD *= alpha; \
+        o4.SFIELD *= alpha; o5.SFIELD *= alpha; o6.SFIELD *= alpha; o7.SFIELD *= alpha; \
+    }
+
+    #define VDO_PV_ACM(DB, OACC) { \
+        const int8 b_v = *((__local const int8*)(&vt_slm[d_base + ((DB) << 3) + lane][0])); \
+        (OACC) = intel_sub_group_f16_f16_matrix_mad_k16(p_mat, b_v, (OACC)); \
+    }
+
+    #define VXMX_ATTN_STEP_ACM(R_CNT, MASK_CAUSAL, KEY_BASE) { \
+        float8 sp0 = (float8)(0.0f), sp1 = (float8)(0.0f); \
+        for (int kb = 0; kb < 4; ++kb) { \
+            const int d_off = d_base + (kb << 4); \
+            const int8 a_q = q_slm[qh][(d_off >> 1) + lane]; \
+            const int8 b_k0 = *((__local const int8*)(&k_slm[lane][d_off])); \
+            const int8 b_k1 = *((__local const int8*)(&k_slm[8 + lane][d_off])); \
+            sp0 = intel_sub_group_f16_f16_matrix_mad_k16(a_q, b_k0, sp0); \
+            sp1 = intel_sub_group_f16_f16_matrix_mad_k16(a_q, b_k1, sp1); \
+        } \
+        if (dq < 2) { \
+            s_slm[qh][dq][0][lane] = sp0.s0; s_slm[qh][dq][0][8 + lane] = sp1.s0; \
+            s_slm[qh][dq][1][lane] = sp0.s1; s_slm[qh][dq][1][8 + lane] = sp1.s1; \
+            s_slm[qh][dq][2][lane] = sp0.s2; s_slm[qh][dq][2][8 + lane] = sp1.s2; \
+            s_slm[qh][dq][3][lane] = sp0.s3; s_slm[qh][dq][3][8 + lane] = sp1.s3; \
+            s_slm[qh][dq][4][lane] = sp0.s4; s_slm[qh][dq][4][8 + lane] = sp1.s4; \
+            s_slm[qh][dq][5][lane] = sp0.s5; s_slm[qh][dq][5][8 + lane] = sp1.s5; \
+            s_slm[qh][dq][6][lane] = sp0.s6; s_slm[qh][dq][6][8 + lane] = sp1.s6; \
+            s_slm[qh][dq][7][lane] = sp0.s7; s_slm[qh][dq][7][8 + lane] = sp1.s7; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (dq >= 2) { \
+            const int slot = dq - 2; \
+            s_slm[qh][slot][0][lane] += sp0.s0; s_slm[qh][slot][0][8 + lane] += sp1.s0; \
+            s_slm[qh][slot][1][lane] += sp0.s1; s_slm[qh][slot][1][8 + lane] += sp1.s1; \
+            s_slm[qh][slot][2][lane] += sp0.s2; s_slm[qh][slot][2][8 + lane] += sp1.s2; \
+            s_slm[qh][slot][3][lane] += sp0.s3; s_slm[qh][slot][3][8 + lane] += sp1.s3; \
+            s_slm[qh][slot][4][lane] += sp0.s4; s_slm[qh][slot][4][8 + lane] += sp1.s4; \
+            s_slm[qh][slot][5][lane] += sp0.s5; s_slm[qh][slot][5][8 + lane] += sp1.s5; \
+            s_slm[qh][slot][6][lane] += sp0.s6; s_slm[qh][slot][6][8 + lane] += sp1.s6; \
+            s_slm[qh][slot][7][lane] += sp0.s7; s_slm[qh][slot][7][8 + lane] += sp1.s7; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        int8 p_mat; \
+        VDO_ROW_SM_ACM(0, s0, mx0, sm0, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM_ACM(1, s1, mx1, sm1, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM_ACM(2, s2, mx2, sm2, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM_ACM(3, s3, mx3, sm3, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM_ACM(4, s4, mx4, sm4, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM_ACM(5, s5, mx5, sm5, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM_ACM(6, s6, mx6, sm6, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_ROW_SM_ACM(7, s7, mx7, sm7, R_CNT, MASK_CAUSAL, KEY_BASE) \
+        VDO_PV_ACM(0, o0) VDO_PV_ACM(1, o1) VDO_PV_ACM(2, o2) VDO_PV_ACM(3, o3) \
+        VDO_PV_ACM(4, o4) VDO_PV_ACM(5, o5) VDO_PV_ACM(6, o6) VDO_PV_ACM(7, o7) \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    }
+
+    #define VLOAD_DENSE_KV16_ACM(K_PTR, V_PTR, VALID) { \
+        if (VALID) { \
+            const half8 k0 = vload8(0, (K_PTR)); \
+            const half8 k1 = vload8(0, (K_PTR) + 8); \
+            vstore8(k0, 0, &k_slm[kv_row][ld_d0]); \
+            vstore8(k1, 0, &k_slm[kv_row][ld_d0 + 8]); \
+            const half8 v0 = vload8(0, (V_PTR)); \
+            const half8 v1 = vload8(0, (V_PTR) + 8); \
+            vt_slm[ld_d0 +  0][kv_row] = v0.s0; vt_slm[ld_d0 +  1][kv_row] = v0.s1; \
+            vt_slm[ld_d0 +  2][kv_row] = v0.s2; vt_slm[ld_d0 +  3][kv_row] = v0.s3; \
+            vt_slm[ld_d0 +  4][kv_row] = v0.s4; vt_slm[ld_d0 +  5][kv_row] = v0.s5; \
+            vt_slm[ld_d0 +  6][kv_row] = v0.s6; vt_slm[ld_d0 +  7][kv_row] = v0.s7; \
+            vt_slm[ld_d0 +  8][kv_row] = v1.s0; vt_slm[ld_d0 +  9][kv_row] = v1.s1; \
+            vt_slm[ld_d0 + 10][kv_row] = v1.s2; vt_slm[ld_d0 + 11][kv_row] = v1.s3; \
+            vt_slm[ld_d0 + 12][kv_row] = v1.s4; vt_slm[ld_d0 + 13][kv_row] = v1.s5; \
+            vt_slm[ld_d0 + 14][kv_row] = v1.s6; vt_slm[ld_d0 + 15][kv_row] = v1.s7; \
+        } else { \
+            for (int j = 0; j < 16; ++j) vt_slm[ld_d0 + j][kv_row] = (half)0.0f; \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+    }
+
+    const int sink_lo = r_start;
+    const int sink_hi = min(r_end, min(128, stage_pos0));
+    if (sink_hi > sink_lo) {
+        global const half* sk = sink_k + (ulong)kv * 128 * 256;
+        global const half* sv = sink_v + (ulong)kv * 128 * 256;
+        for (int r0 = sink_lo; r0 < sink_hi; r0 += 16) {
+            const int r_cnt = min(16, sink_hi - r0);
+            const ulong off = (ulong)(r0 + kv_row) * 256 + (ulong)ld_d0;
+            VLOAD_DENSE_KV16_ACM(sk + off, sv + off, kv_row < r_cnt)
+            VXMX_ATTN_STEP_ACM(r_cnt, false, 0)
+        }
+    }
+
+    if (seal_hi > seal_lo) {
+        const ulong k_row_bytes = (bits_k == 4) ? 128ul : 64ul;
+        const ulong v_row_bytes = (bits_v == 4) ? 128ul : 64ul;
+        global const uchar* kc_base = k_codes + (ulong)kv * (ulong)max_sealed_rows * k_row_bytes;
+        global const uchar* vc_base = v_codes + (ulong)kv * (ulong)max_sealed_rows * v_row_bytes;
+        global const half* ks_base = k_scales + (ulong)kv * (ulong)max_sealed_rows;
+        global const half* vs_base = v_scales + (ulong)kv * (ulong)max_sealed_rows;
+        global const uchar* kmu_base = k_mean_u + (ulong)kv * (ulong)max_blocks * 128;
+        global const half* kms_base = k_mean_s + (ulong)kv * (ulong)max_blocks;
+        global const uchar* vmu_base = v_mean_u + (ulong)kv * (ulong)max_blocks * 128;
+        global const half* vms_base = v_mean_s + (ulong)kv * (ulong)max_blocks;
+
+        for (int r0 = seal_lo; r0 < seal_hi; r0 += 16) {
+            const int r_cnt = min(16, seal_hi - r0);
+            if (sg < r_cnt) {
+                const int sr = (r0 - 128) + sg;
+                const int blk = sr >> 4;
+                if (bits_k == 4) cptc_decode_row_to_slm_b4_sg8(kc_base + (ulong)sr * 128, (float)ks_base[sr], kmu_base + (ulong)blk * 128, (float)kms_base[blk], lane, cb_slm, k_slm[sg]);
+                else cptc_decode_row_to_slm_b2_sg8(kc_base + (ulong)sr * 64, (float)ks_base[sr], kmu_base + (ulong)blk * 128, (float)kms_base[blk], lane, cb_slm, k_slm[sg]);
+                if (bits_v == 4) cptc_decode_row_to_vt_slm_b4_sg8(vc_base + (ulong)sr * 128, (float)vs_base[sr], vmu_base + (ulong)blk * 128, (float)vms_base[blk], lane, cb_slm, vt_slm, sg);
+                else cptc_decode_row_to_vt_slm_b2_sg8(vc_base + (ulong)sr * 64, (float)vs_base[sr], vmu_base + (ulong)blk * 128, (float)vms_base[blk], lane, cb_slm, vt_slm, sg);
+            } else if (sg < 16) {
+                const int zd0 = lane * 32;
+                for (int j = 0; j < 32; ++j) vt_slm[zd0 + j][sg] = (half)0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            VXMX_ATTN_STEP_ACM(r_cnt, false, 0)
+        }
+    }
+
+    const int ring_lo = max(r_start, old_M);
+    const int ring_hi = min(r_end, stage_pos0);
+    if (ring_hi > ring_lo) {
+        global const half* rk = ring_k + (ulong)kv * 256 * 256;
+        global const half* rv = ring_v + (ulong)kv * 256 * 256;
+        for (int r0 = ring_lo; r0 < ring_hi; r0 += 16) {
+            const int r_cnt = min(16, ring_hi - r0);
+            const ulong slot = (ulong)((r0 + kv_row - 128) & 255);
+            const ulong off = slot * 256 + (ulong)ld_d0;
+            VLOAD_DENSE_KV16_ACM(rk + off, rv + off, kv_row < r_cnt)
+            VXMX_ATTN_STEP_ACM(r_cnt, false, 0)
+        }
+    }
+
+    const int st_lo = max(r_start, stage_pos0) - stage_pos0;
+    const int st_hi = min(r_end, stage_pos0 + nt) - stage_pos0;
+    if (st_hi > st_lo) {
+        global const half* stk = stage_k + (ulong)kv * (ulong)stage_stride * 256;
+        global const half* stv = stage_v + (ulong)kv * (ulong)stage_stride * 256;
+        const int s_cnt = st_hi - st_lo;
+        const ulong off = (ulong)(st_lo + kv_row) * 256 + (ulong)ld_d0;
+        VLOAD_DENSE_KV16_ACM(stk + off, stv + off, kv_row < s_cnt)
+        VXMX_ATTN_STEP_ACM(s_cnt, true, st_lo)
+    }
+
+    #undef VLOAD_DENSE_KV16_ACM
+    #undef VXMX_ATTN_STEP_ACM
+    #undef VDO_PV_ACM
+    #undef VDO_ROW_SM_ACM
+
+    #define VSTORE_TERM_ACM(M_IDX, SFIELD, MX, SM) \
+        if ((M_IDX) < nt) { \
+            const int slot = ((M_IDX) * split_k + sp) * 16 + h; \
+            global float* dst = terms_out + (ulong)slot * 256 + d_base; \
+            dst[ 0 + lane] = o0.SFIELD; \
+            dst[ 8 + lane] = o1.SFIELD; \
+            dst[16 + lane] = o2.SFIELD; \
+            dst[24 + lane] = o3.SFIELD; \
+            dst[32 + lane] = o4.SFIELD; \
+            dst[40 + lane] = o5.SFIELD; \
+            dst[48 + lane] = o6.SFIELD; \
+            dst[56 + lane] = o7.SFIELD; \
+            if (dq == 0 && lane == 0) { \
+                terms_peak[slot] = (MX); \
+                terms_mass[slot] = (SM); \
+            } \
+        }
+
+    VSTORE_TERM_ACM(0, s0, mx0, sm0)
+    VSTORE_TERM_ACM(1, s1, mx1, sm1)
+    VSTORE_TERM_ACM(2, s2, mx2, sm2)
+    VSTORE_TERM_ACM(3, s3, mx3, sm3)
+    VSTORE_TERM_ACM(4, s4, mx4, sm4)
+    VSTORE_TERM_ACM(5, s5, mx5, sm5)
+    VSTORE_TERM_ACM(6, s6, mx6, sm6)
+    VSTORE_TERM_ACM(7, s7, mx7, sm7)
+    #undef VSTORE_TERM_ACM
 }
 #endif

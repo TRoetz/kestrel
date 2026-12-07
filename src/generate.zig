@@ -329,6 +329,8 @@ pub fn runEx(
     }
     var off: usize = 0;
     var next_log: usize = 2048;
+    var macro_scratch: ?Engine.MacroScratch = null;
+    defer if (macro_scratch) |*ms| ms.deinit(engine);
     while (off < suffix.len) {
         if (engine.isCancelled()) {
             if (reused > 0 and engine.ckpt_valid and engine.ckpt_tokens.items.len == reused) {
@@ -344,7 +346,10 @@ pub fn runEx(
         if (can_macro) {
             const take: usize = @min(g.macro_prefill_max, @min(rem, engine.qsa_rows - (reused + off)));
             const is_last = (off + take == suffix.len);
-            engine.forwardPrefillMacro(suffix[off..][0..take], is_last) catch |err| {
+            if (macro_scratch == null) {
+                macro_scratch = try Engine.MacroScratch.init(engine, @min(g.macro_prefill_max, suffix.len));
+            }
+            engine.forwardPrefillMacroWithScratch(suffix[off..][0..take], is_last, &macro_scratch.?) catch |err| {
                 if (err == error.ClientDisconnected) {
                     if (reused > 0 and engine.ckpt_valid and engine.ckpt_tokens.items.len == reused) {
                         engine.restorePrefillCheckpoint() catch { engine.reset() catch {}; engine.ckpt_valid = false; };

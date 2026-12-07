@@ -366,27 +366,41 @@ pub const L2ExpertCache = struct {
     }
 
     pub fn evictIfPresent(self: *L2ExpertCache, layer: usize, expert: usize) void {
-        if (self.capacity == 0) return;
+        _ = self.evictAndGetSlot(layer, expert);
+    }
+
+    pub fn evictAndGetSlot(self: *L2ExpertCache, layer: usize, expert: usize) ?usize {
+        if (self.capacity == 0) return null;
         const key = layer * g.experts + expert;
         const slot = self.map[key];
-        if (slot == missing_u16) return;
+        if (slot == missing_u16) return null;
         self.map[key] = missing_u16;
         self.owner_layer[slot] = missing_u16;
         self.owner_expert[slot] = missing_u16;
         self.stamps[slot] = 0;
+        return @intCast(slot);
     }
 
     pub fn installEvicted(self: *L2ExpertCache, layer: usize, expert: usize, data: []const u8) void {
+        self.installEvictedAt(layer, expert, data, null);
+    }
+
+    pub fn installEvictedAt(self: *L2ExpertCache, layer: usize, expert: usize, data: []const u8, hint_slot: ?usize) void {
         if (self.capacity == 0) return;
         const key = layer * g.experts + expert;
         if (self.map[key] != missing_u16) return;
         var found: ?usize = null;
-        while (self.free_cursor < self.capacity) {
-            const c = self.free_cursor;
-            self.free_cursor += 1;
-            if (self.owner_layer[c] == missing_u16) {
-                found = c;
-                break;
+        if (hint_slot) |hs| {
+            if (hs < self.capacity and self.owner_layer[hs] == missing_u16) found = hs;
+        }
+        if (found == null) {
+            while (self.free_cursor < self.capacity) {
+                const c = self.free_cursor;
+                self.free_cursor += 1;
+                if (self.owner_layer[c] == missing_u16) {
+                    found = c;
+                    break;
+                }
             }
         }
         const slot = found orelse self.allocSlot();

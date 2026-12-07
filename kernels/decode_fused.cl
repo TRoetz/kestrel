@@ -193,6 +193,124 @@ SG16 kernel void hc_up_fused_q8xe2_sg16(
     }
 }
 
+// Fused hc_up_fused_q8xe2 + hc_reduce_q8: eliminates the intermediate gates[8192]
+// global write/read and removes 80 kernel launches per decode token.
+// Grid: (hidden / 32) workgroups, local = 128 (8 subgroups of 16).
+SG16 kernel void hc_up_reduce_q8_sg16(
+    global const uchar* W,
+    global const float* low_f32,
+    global const float* norm,
+    global float* out,
+    global ActQ8_32* xq,
+    int hidden,
+    int K,
+    ulong row_bytes)
+{
+    __local ActQ8_32 x_slm[8];
+    __local float v_slm[32];
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;
+    const int lane = lid & 15;
+    const int nb = K >> 5;
+    if (sg < nb) {
+        quant32_slm(low_f32 + (ulong)sg * 32, &x_slm[sg], lane);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int blk = (int)get_group_id(0);
+    const int j_base = blk * 32;
+    const ActQ8_32 x = (lane < nb) ? x_slm[lane] : x_slm[0];
+    const float xd = x.d;
+
+    // Each of the 8 subgroups computes 4 output channels: off = sg*4 + {0,1,2,3}
+    for (int pair = 0; pair < 2; ++pair) {
+        const int off0 = sg * 4 + pair * 2;
+        const int off1 = off0 + 1;
+        const int j0 = j_base + off0;
+        const int j1 = j_base + off1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+        for (int s = 0; s < 4; ++s) {
+            const int r0 = s * hidden + j0;
+            const int r1 = s * hidden + j1;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            if (lane < nb) {
+                global const uchar* wa = W + (ulong)r0 * row_bytes;
+                global const int4* qsa = (global const int4*)wa;
+                global const half* sca = (global const half*)(wa + (ulong)K);
+                const int4 a0 = qsa[2 * lane];
+                const int4 a1 = qsa[2 * lane + 1];
+                int ia = __builtin_IB_dp4a_ss(0, a0.s0, x.q[0]);
+                ia = __builtin_IB_dp4a_ss(ia, a0.s1, x.q[1]);
+                ia = __builtin_IB_dp4a_ss(ia, a0.s2, x.q[2]);
+                ia = __builtin_IB_dp4a_ss(ia, a0.s3, x.q[3]);
+                ia = __builtin_IB_dp4a_ss(ia, a1.s0, x.q[4]);
+                ia = __builtin_IB_dp4a_ss(ia, a1.s1, x.q[5]);
+                ia = __builtin_IB_dp4a_ss(ia, a1.s2, x.q[6]);
+                ia = __builtin_IB_dp4a_ss(ia, a1.s3, x.q[7]);
+                acc0 = (float)ia * ((float)sca[lane] * xd);
+
+                global const uchar* wb = wa + row_bytes;
+                global const int4* qsb = (global const int4*)wb;
+                global const half* scb = (global const half*)(wb + (ulong)K);
+                const int4 b0 = qsb[2 * lane];
+                const int4 b1 = qsb[2 * lane + 1];
+                int ib = __builtin_IB_dp4a_ss(0, b0.s0, x.q[0]);
+                ib = __builtin_IB_dp4a_ss(ib, b0.s1, x.q[1]);
+                ib = __builtin_IB_dp4a_ss(ib, b0.s2, x.q[2]);
+                ib = __builtin_IB_dp4a_ss(ib, b0.s3, x.q[3]);
+                ib = __builtin_IB_dp4a_ss(ib, b1.s0, x.q[4]);
+                ib = __builtin_IB_dp4a_ss(ib, b1.s1, x.q[5]);
+                ib = __builtin_IB_dp4a_ss(ib, b1.s2, x.q[6]);
+                ib = __builtin_IB_dp4a_ss(ib, b1.s3, x.q[7]);
+                acc1 = (float)ib * ((float)scb[lane] * xd);
+            }
+            const float g0 = sub_group_reduce_add(acc0);
+            const float g1 = sub_group_reduce_add(acc1);
+            if (lane == 0) {
+                sum0 += norm[r0] * (1.0f / (1.0f + exp(-g0)));
+                sum1 += norm[r1] * (1.0f / (1.0f + exp(-g1)));
+            }
+        }
+        if (lane == 0) {
+            v_slm[off0] = sum0 * 0.25f;
+            v_slm[off1] = sum1 * 0.25f;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0) {
+        const float v0 = v_slm[lane];
+        const float v1 = v_slm[lane + 16];
+        out[j_base + lane] = v0;
+        out[j_base + lane + 16] = v1;
+
+        const float amax = sub_group_reduce_max(fmax(fabs(v0), fabs(v1)));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = clamp((int)rint(v0 * inv), -127, 127);
+        const int q1 = clamp((int)rint(v1 * inv), -127, 127);
+        const int qsum = sub_group_reduce_add(q0 + q1);
+
+        const int base = (lane & 3) * 4;
+        const int a0 = intel_sub_group_shuffle(q0, base + 0);
+        const int a1 = intel_sub_group_shuffle(q0, base + 1);
+        const int a2 = intel_sub_group_shuffle(q0, base + 2);
+        const int a3 = intel_sub_group_shuffle(q0, base + 3);
+        const int b0 = intel_sub_group_shuffle(q1, base + 0);
+        const int b1 = intel_sub_group_shuffle(q1, base + 1);
+        const int b2 = intel_sub_group_shuffle(q1, base + 2);
+        const int b3 = intel_sub_group_shuffle(q1, base + 3);
+        if (lane < 4) {
+            xq[blk].q[lane] = pack4_s8(a0, a1, a2, a3);
+            xq[blk].q[lane + 4] = pack4_s8(b0, b1, b2, b3);
+        }
+        if (lane == 0) {
+            xq[blk].d = d;
+            xq[blk].s = d * (float)qsum;
+        }
+    }
+}
+
 inline void dot2_q8xe2_slm(
     global const uchar* wa,
     ulong row_bytes,

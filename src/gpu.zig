@@ -14,6 +14,7 @@ fn hkv(h: usize) usize {
 }
 const binary = @embedFile("q4_lite_bin");
 const dp4a_bin = @embedFile("dp4a_bin");
+const acm_grf256_bin: []const u8 = if (build_options.is_acm) @embedFile("acm_grf256_bin") else &.{};
 
 const mat_types = [_]gguf.GgmlType{ .f32, .f16, .q4_xe2, .q8_0, .q8_xe2, .q4_k, .q5_k, .q6_k, .iq3_xxs, .iq4_nl, .iq3_s, .iq4_xs, .bf16 };
 const capacity = g.vocab * @sizeOf(f32);
@@ -102,6 +103,9 @@ pub const Gpu = struct {
     router_resident_k: ze.ZeKernelHandle = undefined,
     moe_gu_hybrid_k: ze.ZeKernelHandle = undefined,
     moe_dn_hybrid_k: ze.ZeKernelHandle = undefined,
+    moe_gu_hybrid_xe2_k: ze.ZeKernelHandle = undefined,
+    moe_gu_hybrid_xe2_q8_k: ze.ZeKernelHandle = undefined,
+    moe_dn_hybrid_xe2_k: ze.ZeKernelHandle = undefined,
     moe_merge_scatter_hybrid_k: ze.ZeKernelHandle = undefined,
     qsa_k: ze.ZeKernelHandle = undefined,
     qsa_packets_k: ze.ZeKernelHandle = undefined,
@@ -158,6 +162,7 @@ pub const Gpu = struct {
     dflash_copy_tap_k: ze.ZeKernelHandle = undefined,
     hc_down_inj_silu_k: ze.ZeKernelHandle = undefined,
     hc_up_fused_k: ze.ZeKernelHandle = undefined,
+    hc_up_reduce_k: ze.ZeKernelHandle = undefined,
     multi_proj4_k: ze.ZeKernelHandle = undefined,
     qsa_sk_out: [*]u8 = undefined,
     qsa_sk_peak: [*]u8 = undefined,
@@ -242,6 +247,17 @@ pub const Gpu = struct {
             return err;
         };
         self.driver.mod_dp4a = fast_module;
+        const xmx_module = if (build_options.is_acm) blk_x: {
+            const xm = self.driver.loadNativeModule(acm_grf256_bin) catch |err| {
+                std.debug.print(
+                    "[gpu] Failed to load AOT grf256 module compiled for '{s}' on '{s}' (device 0x{x:0>4}).\n",
+                    .{ build_options.gpu_arch, self.driver.deviceName(), self.driver.props.device_id },
+                );
+                return err;
+            };
+            self.driver.mod_xmx = xm;
+            break :blk_x xm;
+        } else fast_module;
         const fast_names = [_][*:0]const u8{
             "linear_q4k_m1_sg16",   "linear_q5k_m1_sg16",   "linear_q6k_m1_sg16",  "linear_q8_0_m1_sg16",
             "linear_iq4xs_m1_sg16", "linear_iq4nl_m1_sg16", "linear_iq3s_m1_sg16", "linear_iq3xxs_m1_sg16",
@@ -293,6 +309,9 @@ pub const Gpu = struct {
         self.router_resident_k = try self.driver.createKernel(fast_module, "router_top8_resident_sg16");
         self.moe_gu_hybrid_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_dp4a");
         self.moe_dn_hybrid_k = try self.driver.createKernel(fast_module, "moe_dn_hybrid_dp4a");
+        self.moe_gu_hybrid_xe2_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_xe2_dp4a");
+        self.moe_gu_hybrid_xe2_q8_k = try self.driver.createKernel(fast_module, "moe_gu_hybrid_xe2_q8_dp4a");
+        self.moe_dn_hybrid_xe2_k = try self.driver.createKernel(fast_module, "moe_dn_hybrid_xe2_dp4a");
         self.moe_merge_scatter_hybrid_k = try self.driver.createKernel(fast_module, "moe_merge_scatter_hybrid");
         self.qsa_k = try self.driver.createKernel(fast_module, "qsa_exact_sg16");
         self.qsa_packets_k = try self.driver.createKernel(fast_module, "qsa_packets_sg16");
@@ -332,14 +351,14 @@ pub const Gpu = struct {
         self.qsa_splitk_k = try self.driver.createKernel(fast_module, "qsa_exact_splitk_sg16");
         self.qsa_causal_gqa_k = try self.driver.createKernel(fast_module, "qsa_causal_gqa_dp4a_sg16");
         self.sealkv_prep_k = try self.driver.createKernel(fast_module, "sealkv_prep_append_sg16");
-        self.sealkv_prep_b_k = try self.driver.createKernel(fast_module, "sealkv_prep_stage_batched_sg16");
+        self.sealkv_prep_b_k = try self.driver.createKernel(xmx_module, "sealkv_prep_stage_batched_sg16");
         self.sealkv_copy_dense_k = try self.driver.createKernel(fast_module, "sealkv_copy_stage_to_dense_sg16");
         self.sealkv_means_k = try self.driver.createKernel(fast_module, "sealkv_compute_means_sg16");
         self.sealkv_vit_b4_k = try self.driver.createKernel(fast_module, "sealkv_viterbi_b4_sg16");
         self.sealkv_vit_b2_k = try self.driver.createKernel(fast_module, "sealkv_viterbi_b2_sg16");
-        self.sealkv_decode_k = try self.driver.createKernel(fast_module, "sealkv_decode_splitk_sg16");
+        self.sealkv_decode_k = try self.driver.createKernel(xmx_module, "sealkv_decode_splitk_sg16");
         self.sealkv_merge_k = try self.driver.createKernel(fast_module, "sealkv_lse_merge_gate_sg16");
-        self.sealkv_causal_k = try self.driver.createKernel(fast_module, "sealkv_causal_prefill_sg16");
+        self.sealkv_causal_k = try self.driver.createKernel(xmx_module, "sealkv_causal_prefill_sg16");
         self.dflash_rmsnorm_k = try self.driver.createKernel(fast_module, "dflash_rmsnorm_sg16");
         self.dflash_conv_k = try self.driver.createKernel(fast_module, "dflash_grouped_conv_sg16");
         self.dflash_kv_append_k = try self.driver.createKernel(fast_module, "dflash_kv_append_sg16");
@@ -350,6 +369,7 @@ pub const Gpu = struct {
         self.dflash_copy_tap_k = try self.driver.createKernel(fast_module, "dflash_copy_tap_sg16");
         self.hc_down_inj_silu_k = try self.driver.createKernel(fast_module, "hc_down_inject_silu_sg16");
         self.hc_up_fused_k = try self.driver.createKernel(fast_module, "hc_up_fused_q8xe2_sg16");
+        self.hc_up_reduce_k = try self.driver.createKernel(fast_module, "hc_up_reduce_q8_sg16");
         self.multi_proj4_k = try self.driver.createKernel(fast_module, "multi_proj4_sg16");
         self.moe_gu_grp_k = try self.driver.createKernel(fast_module, "moe_gu_xmx_all_sg16");
         self.moe_dn_grp_k = try self.driver.createKernel(fast_module, "moe_dn_xmx_all_sg16");
@@ -370,28 +390,31 @@ pub const Gpu = struct {
         self.gemm_f16_xmx_k = try self.driver.createKernel(fast_module, "gemm_f16_xmx_sg16");
         self.gemm_f32_skinny_k = try self.driver.createKernel(fast_module, "gemm_f32_skinny_sg16");
         self.gemm_q8xe2_m32_k = try self.driver.createKernel(fast_module, "gemm_q8xe2_xmx_m32_sg16");
-        if (!std.mem.startsWith(u8, build_options.gpu_arch, "acm")) {
-            self.gemm_f32_xmx_k = try self.driver.createKernel(fast_module, "gemm_f32_xmx_sg16");
-            self.moe_gu_batch_q8_k = try self.driver.createKernel(fast_module, "moe_gu_q4xe2_batch_q8_sg16");
-            self.moe_dn_batch_k = try self.driver.createKernel(fast_module, "moe_dn_q4xe2_batch_sg16");
-            try self.driver.setIndirectAccess(self.moe_gu_batch_q8_k.?, 1 | 2 | 4);
-            try self.driver.setIndirectAccess(self.moe_dn_batch_k.?, 1 | 2 | 4);
-        }
+        self.gemm_f32_xmx_k = try self.driver.createKernel(fast_module, "gemm_f32_xmx_sg16");
+        self.moe_gu_batch_q8_k = try self.driver.createKernel(xmx_module, "moe_gu_q4xe2_batch_q8_sg16");
+        self.moe_dn_batch_k = try self.driver.createKernel(fast_module, "moe_dn_q4xe2_batch_sg16");
+        // VRAM-only MoE kernels only dereference Device USM pointers in Expert descriptors;
+        // passing DEVICE (2) instead of HOST|DEVICE|SHARED (7) avoids WDDM residency tracking of the multi-GiB Host USM L2 cache!
+        try self.driver.setIndirectAccess(self.moe_gu_batch_q8_k.?, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_batch_k.?, 2);
 
         try self.driver.setIndirectAccess(self.moe_idx[0], 1 | 2 | 4);
         try self.driver.setIndirectAccess(self.moe_idx[1], 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_gu_hybrid_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_dn_hybrid_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_gu_grp_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_dn_grp_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_gu_xe2_m16_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_dn_xe2_m16_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_gu_iq4xs_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_dn_iq4xs_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_gu_iq3s_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_dn_iq3s_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_gu_iq3xxs_k, 1 | 2 | 4);
-        try self.driver.setIndirectAccess(self.moe_dn_iq3xxs_k, 1 | 2 | 4);
+        try self.driver.setIndirectAccess(self.moe_gu_hybrid_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_hybrid_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_hybrid_xe2_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_hybrid_xe2_q8_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_hybrid_xe2_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_grp_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_grp_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_xe2_m16_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_xe2_m16_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_iq4xs_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_iq4xs_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_iq3s_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_iq3s_k, 2);
+        try self.driver.setIndirectAccess(self.moe_gu_iq3xxs_k, 2);
+        try self.driver.setIndirectAccess(self.moe_dn_iq3xxs_k, 2);
         self.moe_count = 3;
         self.expert_table = try self.allocDevice((g.routed + 1) * @sizeOf(Expert));
         self.expert_hidden = try self.allocDevice((g.routed + 1) * g.feed_forward * @sizeOf(f32));
@@ -403,9 +426,9 @@ pub const Gpu = struct {
         self.act = try self.allocDevice(16 * 1024);
         self.act2 = try self.allocDevice(8 * 1024);
         self.splitk_buf = try self.allocDevice(4 * 512 * @sizeOf(f32));
-        self.qsa_sk_out = try self.allocDevice(128 * g.q_heads * g.head_dim * @sizeOf(f32));
-        self.qsa_sk_peak = try self.allocDevice(128 * g.q_heads * @sizeOf(f32));
-        self.qsa_sk_mass = try self.allocDevice(128 * g.q_heads * @sizeOf(f32));
+        self.qsa_sk_out = try self.allocDevice(256 * g.q_heads * g.head_dim * @sizeOf(f32));
+        self.qsa_sk_peak = try self.allocDevice(256 * g.q_heads * @sizeOf(f32));
+        self.qsa_sk_mass = try self.allocDevice(256 * g.q_heads * @sizeOf(f32));
         self.sealkv_cb = try self.allocDevice(sealkv.codebook_len * @sizeOf(f32));
         const cb_host = sealkv.buildCodebook();
         try self.driver.copySync(self.sealkv_cb, std.mem.sliceAsBytes(&cb_host).ptr, cb_host.len * @sizeOf(f32));
@@ -425,6 +448,9 @@ pub const Gpu = struct {
         self.driver.destroyKernel(self.router_resident_k);
         self.driver.destroyKernel(self.moe_gu_hybrid_k);
         self.driver.destroyKernel(self.moe_dn_hybrid_k);
+        self.driver.destroyKernel(self.moe_gu_hybrid_xe2_k);
+        self.driver.destroyKernel(self.moe_gu_hybrid_xe2_q8_k);
+        self.driver.destroyKernel(self.moe_dn_hybrid_xe2_k);
         self.driver.destroyKernel(self.moe_merge_scatter_hybrid_k);
         self.driver.destroyKernel(self.qsa_k);
         self.driver.destroyKernel(self.qsa_packets_k);
@@ -478,6 +504,7 @@ pub const Gpu = struct {
         self.driver.destroyKernel(self.dflash_copy_tap_k);
         self.driver.destroyKernel(self.hc_down_inj_silu_k);
         self.driver.destroyKernel(self.hc_up_fused_k);
+        self.driver.destroyKernel(self.hc_up_reduce_k);
         self.driver.destroyKernel(self.multi_proj4_k);
         self.driver.destroyKernel(self.moe_gu_grp_k);
         self.driver.destroyKernel(self.moe_dn_grp_k);
@@ -549,17 +576,17 @@ pub const Gpu = struct {
 
     fn run(self: *Gpu, kernel: ze.ZeKernelHandle, groups: usize) !void {
         self.launches += 1;
-        try self.driver.launch(self.driver.imm_compute, kernel, @intCast(groups), 1, 1, wg, 1, 1);
+        try self.driver.launch(self.driver.active_cl, kernel, @intCast(groups), 1, 1, wg, 1, 1);
     }
 
     fn runLocal(self: *Gpu, kernel: ze.ZeKernelHandle, groups: usize, local: usize) !void {
         self.launches += 1;
-        try self.driver.launch(self.driver.imm_compute, kernel, @intCast(groups), 1, 1, @intCast(local), 1, 1);
+        try self.driver.launch(self.driver.active_cl, kernel, @intCast(groups), 1, 1, @intCast(local), 1, 1);
     }
 
     fn runLocal2D(self: *Gpu, kernel: ze.ZeKernelHandle, gx: usize, gy: usize, local: usize) !void {
         self.launches += 1;
-        try self.driver.launch(self.driver.imm_compute, kernel, @intCast(gx), @intCast(gy), 1, @intCast(local), 1, 1);
+        try self.driver.launch(self.driver.active_cl, kernel, @intCast(gx), @intCast(gy), 1, @intCast(local), 1, 1);
     }
 
     fn fastIndex(codec: gguf.GgmlType) ?usize {
@@ -822,9 +849,15 @@ pub const Gpu = struct {
         host_mb: [*]u8,
         xq_u32_cnt: u32,
         expected_seq: u32,
+        signal_event: bool,
     ) !void {
         try self.setArgs(self.router_hybrid_k, .{ logits, shared, slot_map, layer_info, out_experts, out_pkt, self.act, host_mb, xq_u32_cnt, expected_seq });
-        try self.runLocal(self.router_hybrid_k, 1, 16);
+        if (signal_event) {
+            self.launches += 1;
+            try self.driver.launchSignal(self.driver.active_cl, self.router_hybrid_k, 1, 1, 1, 16, 1, 1, self.driver.route_event);
+        } else {
+            try self.runLocal(self.router_hybrid_k, 1, 16);
+        }
     }
 
     pub fn routerTop8Resident(
@@ -839,15 +872,33 @@ pub const Gpu = struct {
         try self.runLocal(self.router_resident_k, 1, 16);
     }
 
-    pub fn expertBatchHybridScatter(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, residual: [*]u8, inject: [*]const u8) !void {
+    pub fn expertBatchHybridGuQuant(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, xe2_fast: bool) !void {
+        if (xe2_fast) {
+            try self.setArgs(self.moe_gu_hybrid_xe2_q8_k, .{ experts, pkt, self.act, self.act2 });
+            try self.runLocal(self.moe_gu_hybrid_xe2_q8_k, (g.routed + 1) * (g.feed_forward / 32), 256);
+            return;
+        }
         try self.setArgs(self.moe_gu_hybrid_k, .{ experts, pkt, self.act, self.grid, self.expert_hidden });
         try self.runLocal(self.moe_gu_hybrid_k, (g.routed + 1) * g.feed_forward / 8, 128);
         try self.setArgs(self.quant, .{ self.expert_hidden, self.act2, @as(u32, g.routed + 1), @as(u32, g.feed_forward) });
         try self.runLocal(self.quant, std.math.divCeil(usize, (g.routed + 1) * g.feed_forward / 32, 4) catch unreachable, 64);
-        try self.setArgs(self.moe_dn_hybrid_k, .{ experts, pkt, self.act2, self.grid, self.expert_out });
-        try self.runLocal(self.moe_dn_hybrid_k, (g.routed + 1) * g.hidden / 8, 128);
+    }
+
+    pub fn expertBatchHybridDnMerge(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, residual: [*]u8, inject: [*]const u8, xe2_fast: bool) !void {
+        if (xe2_fast) {
+            try self.setArgs(self.moe_dn_hybrid_xe2_k, .{ experts, pkt, self.act2, self.expert_out });
+            try self.runLocal(self.moe_dn_hybrid_xe2_k, (g.routed + 1) * g.hidden / 8, 128);
+        } else {
+            try self.setArgs(self.moe_dn_hybrid_k, .{ experts, pkt, self.act2, self.grid, self.expert_out });
+            try self.runLocal(self.moe_dn_hybrid_k, (g.routed + 1) * g.hidden / 8, 128);
+        }
         try self.setArgs(self.moe_merge_scatter_hybrid_k, .{ self.expert_out, pkt, residual, inject });
         try self.run(self.moe_merge_scatter_hybrid_k, g.hidden / wg);
+    }
+
+    pub fn expertBatchHybridScatter(self: *Gpu, experts: [*]const u8, pkt: [*]const u8, residual: [*]u8, inject: [*]const u8, xe2_fast: bool) !void {
+        try self.expertBatchHybridGuQuant(experts, pkt, xe2_fast);
+        try self.expertBatchHybridDnMerge(experts, pkt, residual, inject, xe2_fast);
     }
 
     pub fn expertBatchIndexed(self: *Gpu, table: [*]const u8, sel_ids: [*]const u8, sel_w: [*]const u8, y: [*]u8) !void {
@@ -1207,6 +1258,14 @@ pub const Gpu = struct {
         try self.runLocal(self.hc_up_fused_k, std.math.divCeil(usize, n, 16) catch unreachable, 128);
     }
 
+    pub fn hcUpReduceQ8Xe2(self: *Gpu, up: Matrix, low_f32: [*]const u8, norm: [*]const u8, out: [*]u8, hidden: usize, k: usize) !void {
+        try self.setArgs(self.hc_up_reduce_k, .{
+            up.memory, low_f32, norm, out, self.act,
+            @as(i32, @intCast(hidden)), @as(i32, @intCast(k)), @as(u64, up.stride),
+        });
+        try self.runLocal(self.hc_up_reduce_k, hidden / 32, 128);
+    }
+
     pub fn multiProj4(
         self: *Gpu,
         m0: Matrix, y0: [*]u8, n0: usize,
@@ -1416,7 +1475,7 @@ pub const Gpu = struct {
         out: [*]u8,
         pos: usize,
     ) !void {
-        const split_k: usize = if (pos >= 24576) 128 else if (pos >= 8192) 64 else if (pos >= 1024) 32 else if (pos >= 128) 16 else 1;
+        const split_k: usize = if (pos >= 65536) 256 else if (pos >= 12288) 128 else if (pos >= 4096) 64 else if (pos >= 1024) 32 else if (pos >= 128) 16 else 1;
         const sealed_end = sealkv.sealedEnd(pos + 1);
         try self.setArgs(self.sealkv_decode_k, .{
             kv.sink_k, kv.sink_v, kv.ring_k, kv.ring_v,
@@ -1432,7 +1491,7 @@ pub const Gpu = struct {
         try self.runLocal2D(self.sealkv_decode_k, g.kv_heads, split_k, 128);
         try self.setArgs(self.sealkv_merge_k, .{
             self.qsa_sk_out, self.qsa_sk_peak, self.qsa_sk_mass,
-            @as(i32, @intCast(split_k)), self.sealkv_rht, gate, out,
+            @as(i32, @intCast(split_k)), self.sealkv_rht, gate, out, self.act,
         });
         try self.runLocal(self.sealkv_merge_k, g.q_heads, 16);
     }
@@ -1479,12 +1538,7 @@ pub const Gpu = struct {
             @as(i32, @intCast(lay.mode.bitsK())), @as(i32, @intCast(lay.mode.bitsV())),
             @as(i32, @intCast(m)), @as(i32, @intCast(stage_stride)), @as(i32, @intCast(stage_q_off)),
         });
-        const is_acm = std.mem.startsWith(u8, build_options.gpu_arch, "acm");
-        if (is_acm) {
-            try self.runLocal2D(self.sealkv_causal_k, g.kv_heads, std.math.divCeil(usize, m, 4) catch unreachable, 128);
-        } else {
-            try self.runLocal2D(self.sealkv_causal_k, g.kv_heads, std.math.divCeil(usize, m, 8) catch unreachable, 256);
-        }
+        try self.runLocal2D(self.sealkv_causal_k, g.kv_heads, std.math.divCeil(usize, m, 8) catch unreachable, 256);
     }
 
     pub fn matvec(self: *Gpu, weights: [*]const u8, codec: gguf.GgmlType, x: []const f32, y: []f32) !void {

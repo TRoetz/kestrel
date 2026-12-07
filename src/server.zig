@@ -6,7 +6,7 @@ const sp = @import("stream_parser.zig");
 const Io = std.Io;
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 
-const default_model = "qwen4-35b-a3b-ud-iq3_s";
+const default_model = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
 var next_call_seq = std.atomic.Value(u64).init(1);
 const json_hdr = &.{
     std.http.Header{ .name = "content-type", .value = "application/json" },

@@ -95,9 +95,22 @@ pub const Pool = struct {
                 const g_rb: usize = @intCast(me.layout.codec[0].rowBytes(g.hidden));
                 const u_rb: usize = @intCast(me.layout.codec[1].rowBytes(g.hidden));
                 if (me.layout.codec[0] == .q4_xe2 and me.layout.codec[1] == .q4_xe2) {
-
                     var gbuf: [g.feed_forward]f32 = undefined;
                     var r = r0;
+                    while (r + 3 < r1) : (r += 4) {
+                        const gv4 = quant.dot4RowsQ4Xe2Avx2(
+                            gate_raw[r * g_rb ..][0..g_rb],
+                            gate_raw[(r + 1) * g_rb ..][0..g_rb],
+                            gate_raw[(r + 2) * g_rb ..][0..g_rb],
+                            gate_raw[(r + 3) * g_rb ..][0..g_rb],
+                            &self.xq,
+                            g.hidden / 32,
+                        );
+                        gbuf[r - r0] = ops.silu(gv4[0]);
+                        gbuf[r + 1 - r0] = ops.silu(gv4[1]);
+                        gbuf[r + 2 - r0] = ops.silu(gv4[2]);
+                        gbuf[r + 3 - r0] = ops.silu(gv4[3]);
+                    }
                     while (r + 1 < r1) : (r += 2) {
                         const gv2 = quant.dot2RowsQ4Xe2Avx2(
                             gate_raw[r * g_rb ..][0..g_rb],
@@ -114,6 +127,20 @@ pub const Pool = struct {
                         gbuf[r - r0] = ops.silu(gv[0]);
                     }
                     r = r0;
+                    while (r + 3 < r1) : (r += 4) {
+                        const uv4 = quant.dot4RowsQ4Xe2Avx2(
+                            up_raw[r * u_rb ..][0..u_rb],
+                            up_raw[(r + 1) * u_rb ..][0..u_rb],
+                            up_raw[(r + 2) * u_rb ..][0..u_rb],
+                            up_raw[(r + 3) * u_rb ..][0..u_rb],
+                            &self.xq,
+                            g.hidden / 32,
+                        );
+                        self.hidden[mi][r] = gbuf[r - r0] * uv4[0];
+                        self.hidden[mi][r + 1] = gbuf[r + 1 - r0] * uv4[1];
+                        self.hidden[mi][r + 2] = gbuf[r + 2 - r0] * uv4[2];
+                        self.hidden[mi][r + 3] = gbuf[r + 3 - r0] * uv4[3];
+                    }
                     while (r + 1 < r1) : (r += 2) {
                         const uv2 = quant.dot2RowsQ4Xe2Avx2(
                             up_raw[r * u_rb ..][0..u_rb],
@@ -155,6 +182,20 @@ pub const Pool = struct {
                 const sc = me.scale;
                 if (me.layout.codec[2] == .q4_xe2) {
                     var r = r0;
+                    while (r + 3 < r1) : (r += 4) {
+                        const dv4 = quant.dot4RowsQ4Xe2Avx2(
+                            dn_raw[r * d_rb ..][0..d_rb],
+                            dn_raw[(r + 1) * d_rb ..][0..d_rb],
+                            dn_raw[(r + 2) * d_rb ..][0..d_rb],
+                            dn_raw[(r + 3) * d_rb ..][0..d_rb],
+                            &self.hq[mi],
+                            g.feed_forward / 32,
+                        );
+                        self.out[r] += dv4[0] * sc;
+                        self.out[r + 1] += dv4[1] * sc;
+                        self.out[r + 2] += dv4[2] * sc;
+                        self.out[r + 3] += dv4[3] * sc;
+                    }
                     while (r + 1 < r1) : (r += 2) {
                         const dv2 = quant.dot2RowsQ4Xe2Avx2(
                             dn_raw[r * d_rb ..][0..d_rb],

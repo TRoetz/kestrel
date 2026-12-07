@@ -30,7 +30,8 @@ pub fn requireAvx2() !void {
             : [_] "={ecx}" (-> u32),
             : [_] "{eax}" (@as(u32, 1)),
             : .{ .eax = true, .ebx = true, .edx = true });
-        if ((features & (1 << 12)) == 0) return error.UnsupportedCpu;
+        if ((features & (1 << 12)) == 0) return error.UnsupportedCpu; // FMA
+        if ((features & (1 << 29)) == 0) return error.UnsupportedCpu; // F16C
     }
 }
 
@@ -159,6 +160,83 @@ pub inline fn dot2RowsQ4Xe2Avx2(
     return .{
         @reduce(.Add, acc0) - 8.0 * bias0,
         @reduce(.Add, acc1) - 8.0 * bias1,
+    };
+}
+
+pub inline fn dot4RowsQ4Xe2Avx2(
+    row0: []const u8,
+    row1: []const u8,
+    row2: []const u8,
+    row3: []const u8,
+    xq: []const ActQ8_32Cpu,
+    nb32: usize,
+) [4]f32 {
+    const U8x16 = @Vector(16, u8);
+    const lo_mask16: U8x16 = @splat(0x0F);
+    const sh4_16: @Vector(16, u3) = @splat(4);
+    const shuf_mask = [32]i32{
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15, -16,
+    };
+    const qs0 = row0[0 .. nb32 * 16];
+    const sc0 = row0[nb32 * 16 ..];
+    const qs1 = row1[0 .. nb32 * 16];
+    const sc1 = row1[nb32 * 16 ..];
+    const qs2 = row2[0 .. nb32 * 16];
+    const sc2 = row2[nb32 * 16 ..];
+    const qs3 = row3[0 .. nb32 * 16];
+    const sc3 = row3[nb32 * 16 ..];
+
+    var acc0: F32x8 = @splat(0.0);
+    var acc1: F32x8 = @splat(0.0);
+    var acc2: F32x8 = @splat(0.0);
+    var acc3: F32x8 = @splat(0.0);
+    var bias0: f32 = 0.0;
+    var bias1: f32 = 0.0;
+    var bias2: f32 = 0.0;
+    var bias3: f32 = 0.0;
+
+    for (0..nb32) |b| {
+        const xp = &xq[b];
+        const xq_v: I8x32 = xp.q;
+        const xd = xp.d;
+        const xs = xp.s;
+
+        const r0: U8x16 = qs0[b * 16 ..][0..16].*;
+        const r1: U8x16 = qs1[b * 16 ..][0..16].*;
+        const r2: U8x16 = qs2[b * 16 ..][0..16].*;
+        const r3: U8x16 = qs3[b * 16 ..][0..16].*;
+
+        const uv0: U8x32 = @shuffle(u8, r0 & lo_mask16, r0 >> sh4_16, shuf_mask);
+        const uv1: U8x32 = @shuffle(u8, r1 & lo_mask16, r1 >> sh4_16, shuf_mask);
+        const uv2: U8x32 = @shuffle(u8, r2 & lo_mask16, r2 >> sh4_16, shuf_mask);
+        const uv3: U8x32 = @shuffle(u8, r3 & lo_mask16, r3 >> sh4_16, shuf_mask);
+
+        const d0 = fp16ToF32(std.mem.readInt(u16, sc0[b * 2 ..][0..2], .little));
+        const d1 = fp16ToF32(std.mem.readInt(u16, sc1[b * 2 ..][0..2], .little));
+        const d2 = fp16ToF32(std.mem.readInt(u16, sc2[b * 2 ..][0..2], .little));
+        const d3 = fp16ToF32(std.mem.readInt(u16, sc3[b * 2 ..][0..2], .little));
+
+        const f0: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv0, xq_v));
+        const f1: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv1, xq_v));
+        const f2: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv2, xq_v));
+        const f3: F32x8 = @floatFromInt(dotU8S8x32VecAvx2(uv3, xq_v));
+
+        acc0 = @mulAdd(F32x8, @splat(d0 * xd), f0, acc0);
+        acc1 = @mulAdd(F32x8, @splat(d1 * xd), f1, acc1);
+        acc2 = @mulAdd(F32x8, @splat(d2 * xd), f2, acc2);
+        acc3 = @mulAdd(F32x8, @splat(d3 * xd), f3, acc3);
+
+        bias0 = @mulAdd(f32, d0, xs, bias0);
+        bias1 = @mulAdd(f32, d1, xs, bias1);
+        bias2 = @mulAdd(f32, d2, xs, bias2);
+        bias3 = @mulAdd(f32, d3, xs, bias3);
+    }
+    return .{
+        @reduce(.Add, acc0) - 8.0 * bias0,
+        @reduce(.Add, acc1) - 8.0 * bias1,
+        @reduce(.Add, acc2) - 8.0 * bias2,
+        @reduce(.Add, acc3) - 8.0 * bias3,
     };
 }
 
@@ -435,6 +513,139 @@ pub fn dequantRowScalar(t: gguf.GgmlType, raw: []const u8, dst: []f32) void {
                         dst[b * 256 + n + l + 32] = d * @as(f32, @floatFromInt(s2)) * @as(f32, @floatFromInt(q2));
                         dst[b * 256 + n + l + 64] = d * @as(f32, @floatFromInt(s4)) * @as(f32, @floatFromInt(q3));
                         dst[b * 256 + n + l + 96] = d * @as(f32, @floatFromInt(s6)) * @as(f32, @floatFromInt(q4));
+                    }
+                }
+            }
+        },
+        .iq2_xxs => {
+            const nb = k / 256;
+            for (0..nb) |b| {
+                const blk = raw[b * 66 ..][0..66];
+                const d = fp16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+                const qs = blk[2..66];
+                for (0..8) |ib| {
+                    const aux_idx = qs[ib * 8 ..][0..4];
+                    const aux_sig = std.mem.readInt(u32, qs[ib * 8 + 4 ..][0..4], .little);
+                    const db = d * (0.5 + @as(f32, @floatFromInt(aux_sig >> 28))) * 0.25;
+                    for (0..4) |l| {
+                        const gv = iq.iq2xxsGrid(aux_idx[l]);
+                        const signs = iq.ksignsIq2xs(@intCast((aux_sig >> @intCast(7 * l)) & 127));
+                        for (0..8) |j| {
+                            const mag: f32 = @floatFromInt(@as(u8, @truncate(gv >> @intCast(j * 8))));
+                            const s: f32 = if ((signs & iq.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+                            dst[b * 256 + ib * 32 + l * 8 + j] = db * mag * s;
+                        }
+                    }
+                }
+            }
+        },
+        .iq2_xs => {
+            const nb = k / 256;
+            for (0..nb) |b| {
+                const blk = raw[b * 74 ..][0..74];
+                const d = fp16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+                const qs = blk[2..66];
+                const scales = blk[66..74];
+                for (0..8) |ib| {
+                    const db0 = d * (0.5 + @as(f32, @floatFromInt(scales[ib] & 0x0F))) * 0.25;
+                    const db1 = d * (0.5 + @as(f32, @floatFromInt(scales[ib] >> 4))) * 0.25;
+                    for (0..4) |l| {
+                        const q = std.mem.readInt(u16, qs[(ib * 4 + l) * 2 ..][0..2], .little);
+                        const gv = iq.iq2xsGrid(q & 511);
+                        const signs = iq.ksignsIq2xs(q >> 9);
+                        const db = if (l < 2) db0 else db1;
+                        for (0..8) |j| {
+                            const mag: f32 = @floatFromInt(@as(u8, @truncate(gv >> @intCast(j * 8))));
+                            const s: f32 = if ((signs & iq.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+                            dst[b * 256 + ib * 32 + l * 8 + j] = db * mag * s;
+                        }
+                    }
+                }
+            }
+        },
+        .iq2_s => {
+            const nb = k / 256;
+            for (0..nb) |b| {
+                const blk = raw[b * 82 ..][0..82];
+                const d = fp16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+                const qs = blk[2..34];
+                const signs = blk[34..66];
+                const qh = blk[66..74];
+                const scales = blk[74..82];
+                for (0..8) |ib| {
+                    const db0 = d * (0.5 + @as(f32, @floatFromInt(scales[ib] & 0x0F))) * 0.25;
+                    const db1 = d * (0.5 + @as(f32, @floatFromInt(scales[ib] >> 4))) * 0.25;
+                    for (0..4) |l| {
+                        const dl = if (l < 2) db0 else db1;
+                        const idx: usize = @as(usize, qs[ib * 4 + l]) | ((@as(usize, qh[ib]) << @intCast(8 - 2 * l)) & 0x300);
+                        const gv = iq.iq2sGrid(idx);
+                        const sb = signs[ib * 4 + l];
+                        for (0..8) |j| {
+                            const mag: f32 = @floatFromInt(@as(u8, @truncate(gv >> @intCast(j * 8))));
+                            const s: f32 = if ((sb & iq.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+                            dst[b * 256 + ib * 32 + l * 8 + j] = dl * mag * s;
+                        }
+                    }
+                }
+            }
+        },
+        .iq1_s => {
+            const nb = k / 256;
+            for (0..nb) |b| {
+                const blk = raw[b * 50 ..][0..50];
+                const d = fp16ToF32(std.mem.readInt(u16, blk[0..2], .little));
+                const qs = blk[2..34];
+                const qh = blk[34..50];
+                for (0..8) |ib| {
+                    const qhv = std.mem.readInt(u16, qh[ib * 2 ..][0..2], .little);
+                    const dl = d * @as(f32, @floatFromInt(2 * ((qhv >> 12) & 7) + 1));
+                    const delta: f32 = if ((qhv & 0x8000) != 0) -iq.iq1s_delta else iq.iq1s_delta;
+                    for (0..4) |l| {
+                        const idx: usize = @as(usize, qs[ib * 4 + l]) | ((@as(usize, (qhv >> @intCast(3 * l)) & 7)) << 8);
+                        const gv = iq.iq1sGrid(idx);
+                        for (0..8) |j| {
+                            const g_val: i8 = @bitCast(@as(u8, @truncate(gv >> @intCast(j * 8))));
+                            dst[b * 256 + ib * 32 + l * 8 + j] = dl * (@as(f32, @floatFromInt(g_val)) + delta);
+                        }
+                    }
+                }
+            }
+        },
+        .iq1_m => {
+            const nb = k / 256;
+            for (0..nb) |b| {
+                const blk = raw[b * 56 ..][0..56];
+                const qs = blk[0..32];
+                const qh = blk[32..48];
+                var sc: [4]u16 = undefined;
+                for (0..4) |si| sc[si] = std.mem.readInt(u16, blk[48 + si * 2 ..][0..2], .little);
+                const scale_u16: u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+                const d = fp16ToF32(scale_u16);
+                for (0..8) |ib| {
+                    const sh0: u4 = @intCast(6 * (ib % 2));
+                    const dl1 = d * @as(f32, @floatFromInt(2 * ((sc[ib / 2] >> sh0) & 0x7) + 1));
+                    const dl2 = d * @as(f32, @floatFromInt(2 * ((sc[ib / 2] >> (sh0 + 3)) & 0x7) + 1));
+                    const qs_sub = qs[ib * 4 ..][0..4];
+                    const qh_sub = qh[ib * 2 ..][0..2];
+                    const idxs = [4]usize{
+                        @as(usize, qs_sub[0]) | ((@as(usize, qh_sub[0]) << 8) & 0x700),
+                        @as(usize, qs_sub[1]) | ((@as(usize, qh_sub[0]) << 4) & 0x700),
+                        @as(usize, qs_sub[2]) | ((@as(usize, qh_sub[1]) << 8) & 0x700),
+                        @as(usize, qs_sub[3]) | ((@as(usize, qh_sub[1]) << 4) & 0x700),
+                    };
+                    const deltas = [4]f32{
+                        if ((qh_sub[0] & 0x08) != 0) -iq.iq1s_delta else iq.iq1s_delta,
+                        if ((qh_sub[0] & 0x80) != 0) -iq.iq1s_delta else iq.iq1s_delta,
+                        if ((qh_sub[1] & 0x08) != 0) -iq.iq1s_delta else iq.iq1s_delta,
+                        if ((qh_sub[1] & 0x80) != 0) -iq.iq1s_delta else iq.iq1s_delta,
+                    };
+                    for (0..4) |l| {
+                        const dl = if (l < 2) dl1 else dl2;
+                        const gv = iq.iq1sGrid(idxs[l]);
+                        for (0..8) |j| {
+                            const g_val: i8 = @bitCast(@as(u8, @truncate(gv >> @intCast(j * 8))));
+                            dst[b * 256 + ib * 32 + l * 8 + j] = dl * (@as(f32, @floatFromInt(g_val)) + deltas[l]);
+                        }
                     }
                 }
             }
@@ -894,6 +1105,110 @@ pub fn quantQ8Xe2Row(src: []const f32, dst: []u8) void {
         for (0..32) |j| {
             const q: i8 = @intFromFloat(std.math.clamp(@round(x[j] * inv), -127.0, 127.0));
             qs[b * 32 + j] = @bitCast(q);
+        }
+    }
+}
+
+test "IQ1 and IQ2 scalar dequantizers decode GGML superblocks accurately" {
+    var out: [256]f32 = undefined;
+    const one_f16: u16 = @bitCast(@as(f16, 1.0));
+
+    // IQ2_XXS: d=1.0, ib=0 has aux_idx={1,2,3,4}, aux_sig scale=3 (db = 1*(0.5+3)*0.25 = 0.875), sign idx=1 for l=0
+    {
+        var blk: [66]u8 = @splat(0);
+        std.mem.writeInt(u16, blk[0..2], one_f16, .little);
+        blk[2] = 1;
+        std.mem.writeInt(u32, blk[6..10], (@as(u32, 3) << 28) | 1, .little);
+        dequantRowScalar(.iq2_xxs, &blk, &out);
+        const gv = iq.iq2xxsGrid(1);
+        const signs = iq.ksignsIq2xs(1);
+        for (0..8) |j| {
+            const mag: f32 = @floatFromInt(@as(u8, @truncate(gv >> @intCast(j * 8))));
+            const s: f32 = if ((signs & iq.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+            try std.testing.expectApproxEqAbs(0.875 * mag * s, out[j], 1e-6);
+        }
+    }
+
+    // IQ2_XS: d=1.0, scales[0]=0x21 (db0=0.375, db1=0.625), qs[0]=(5<<9)|7, qs[2]=(2<<9)|300
+    {
+        var blk: [74]u8 = @splat(0);
+        std.mem.writeInt(u16, blk[0..2], one_f16, .little);
+        blk[66] = 0x21;
+        std.mem.writeInt(u16, blk[2..4], (5 << 9) | 7, .little);
+        std.mem.writeInt(u16, blk[6..8], (2 << 9) | 300, .little);
+        dequantRowScalar(.iq2_xs, &blk, &out);
+        const gv0 = iq.iq2xsGrid(7);
+        const s0 = iq.ksignsIq2xs(5);
+        for (0..8) |j| {
+            const mag: f32 = @floatFromInt(@as(u8, @truncate(gv0 >> @intCast(j * 8))));
+            const s: f32 = if ((s0 & iq.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+            try std.testing.expectApproxEqAbs(0.375 * mag * s, out[j], 1e-6);
+        }
+        const gv2 = iq.iq2xsGrid(300);
+        const s2 = iq.ksignsIq2xs(2);
+        for (0..8) |j| {
+            const mag: f32 = @floatFromInt(@as(u8, @truncate(gv2 >> @intCast(j * 8))));
+            const s: f32 = if ((s2 & iq.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+            try std.testing.expectApproxEqAbs(0.625 * mag * s, out[16 + j], 1e-6);
+        }
+    }
+
+    // IQ2_S: d=1.0, qs[0]=5, signs[0]=0xAA, qh[0]=0x03 (idx0 = 5 | 0x300 = 773), scales[0]=0x40 (db0=0.125, db1=1.125)
+    {
+        var blk: [82]u8 = @splat(0);
+        std.mem.writeInt(u16, blk[0..2], one_f16, .little);
+        blk[2] = 5;
+        blk[34] = 0xAA;
+        blk[66] = 0x03;
+        blk[74] = 0x40;
+        dequantRowScalar(.iq2_s, &blk, &out);
+        const gv = iq.iq2sGrid(773);
+        for (0..8) |j| {
+            const mag: f32 = @floatFromInt(@as(u8, @truncate(gv >> @intCast(j * 8))));
+            const s: f32 = if ((0xAA & iq.kmask_iq2xs[j]) != 0) -1.0 else 1.0;
+            try std.testing.expectApproxEqAbs(0.125 * mag * s, out[j], 1e-6);
+        }
+    }
+
+    // IQ1_S: d=1.0, qs[0]=11, qh[0]=(1<<15)|(2<<12)|3 (delta=-0.125, dl=5, idx0=11|(3<<8)=779)
+    {
+        var blk: [50]u8 = @splat(0);
+        std.mem.writeInt(u16, blk[0..2], one_f16, .little);
+        blk[2] = 11;
+        std.mem.writeInt(u16, blk[34..36], 0x8000 | (2 << 12) | 3, .little);
+        dequantRowScalar(.iq1_s, &blk, &out);
+        const gv = iq.iq1sGrid(779);
+        for (0..8) |j| {
+            const g_val: i8 = @bitCast(@as(u8, @truncate(gv >> @intCast(j * 8))));
+            try std.testing.expectApproxEqAbs(5.0 * (@as(f32, @floatFromInt(g_val)) - 0.125), out[j], 1e-6);
+        }
+    }
+
+    // IQ1_M: pack d=1.0 (0x3C00) into top nibbles of sc[0..3]: sc[2]|=0xC000, sc[3]|=0x3000; low scales for ib=0: sc[0]|=(2<<0)|(1<<3) -> dl1=5, dl2=3
+    {
+        var blk: [56]u8 = @splat(0);
+        blk[0] = 9; // qs[0]
+        blk[2] = 13; // qs[2]
+        blk[32] = 0x0B; // qh[0]: low 3 bits=3 -> idx0=9|0x300=777, bit 3 set -> delta0=-0.125
+        blk[33] = 0x05; // qh[1]: low 3 bits=5 -> idx2=13|0x500=1293, bit 3 clear -> delta2=+0.125
+        const sc0: u16 = ((one_f16 & 0x000F) << 12) | (2 << 0) | (1 << 3);
+        const sc1: u16 = ((one_f16 & 0x00F0) << 8);
+        const sc2: u16 = ((one_f16 & 0x0F00) << 4);
+        const sc3: u16 = (one_f16 & 0xF000);
+        std.mem.writeInt(u16, blk[48..50], sc0, .little);
+        std.mem.writeInt(u16, blk[50..52], sc1, .little);
+        std.mem.writeInt(u16, blk[52..54], sc2, .little);
+        std.mem.writeInt(u16, blk[54..56], sc3, .little);
+        dequantRowScalar(.iq1_m, &blk, &out);
+        const gv0 = iq.iq1sGrid(777);
+        for (0..8) |j| {
+            const g_val: i8 = @bitCast(@as(u8, @truncate(gv0 >> @intCast(j * 8))));
+            try std.testing.expectApproxEqAbs(5.0 * (@as(f32, @floatFromInt(g_val)) - 0.125), out[j], 1e-6);
+        }
+        const gv2 = iq.iq1sGrid(1293);
+        for (0..8) |j| {
+            const g_val: i8 = @bitCast(@as(u8, @truncate(gv2 >> @intCast(j * 8))));
+            try std.testing.expectApproxEqAbs(3.0 * (@as(f32, @floatFromInt(g_val)) + 0.125), out[16 + j], 1e-6);
         }
     }
 }

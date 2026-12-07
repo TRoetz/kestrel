@@ -261,9 +261,14 @@ const Plan = struct {
                 if (t.n_dims != 3 or t.cols() != shape[0] or t.rows() != shape[1] or t.experts() != g.experts)
                     return error.InvalidExpertShape;
                 source[i] = t.ggml_type;
-                if (source[i] != .iq3_s and source[i] != .iq3_xxs and source[i] != .iq4_xs and source[i] != .iq4_nl and
+                if (source[i] != .iq1_m and source[i] != .iq1_s and
+                    source[i] != .iq2_xxs and source[i] != .iq2_xs and source[i] != .iq2_s and
+                    source[i] != .iq3_s and source[i] != .iq3_xxs and source[i] != .iq4_xs and source[i] != .iq4_nl and
                     source[i] != .q4_k and source[i] != .q5_k and source[i] != .q6_k and source[i] != .q8_0 and
                     source[i] != .q4_xe2 and source[i] != .q8_xe2 and source[i] != .f16 and source[i] != .bf16)
+                    return error.InvalidExpertCodec;
+                if (expert_mode == .keep and (source[i] == .iq1_m or source[i] == .iq1_s or
+                    source[i] == .iq2_xxs or source[i] == .iq2_xs or source[i] == .iq2_s))
                     return error.InvalidExpertCodec;
                 target[i] = switch (expert_mode) {
                     .q4 => .q4_xe2,
@@ -368,17 +373,114 @@ fn shouldRequantXe2(_: gguf.TensorInfo) bool {
 fn shouldRequantQ8Xe2(info: gguf.TensorInfo) bool {
     if (std.mem.eql(u8, info.name, "token_embd.weight")) return false;
     if (info.n_dims != 2 or info.cols() % 256 != 0) return false;
-    return info.ggml_type == .q6_k or info.ggml_type == .q5_k or info.ggml_type == .q4_k or info.ggml_type == .q8_0;
+    return info.ggml_type == .q6_k or info.ggml_type == .q5_k or info.ggml_type == .q4_k or info.ggml_type == .q8_0 or info.ggml_type == .iq4_xs or info.ggml_type == .bf16;
 }
 
-fn writeQ8Xe2Matrix(w: *Io.Writer, src: []const u8, from: gguf.GgmlType, cols: usize) !void {
+pub const LoraMatrix = struct {
+    target: []const u8,
+    a: []f32, // [rank * cols]
+    b: []f32, // [rows * rank]
+    rank: usize,
+    cols: usize,
+    rows: usize,
+    scale: f32,
+};
+
+fn parseLoraSpec(spec: []const u8) struct { path: []const u8, scale: f32 } {
+    if (std.mem.lastIndexOfScalar(u8, spec, ':')) |colon| {
+        const after = spec[colon + 1 ..];
+        const has_sep = std.mem.indexOfAny(u8, after, "\\/") != null;
+        if (!has_sep and after.len > 0) {
+            if (std.fmt.parseFloat(f32, after)) |sc| {
+                return .{ .path = spec[0..colon], .scale = sc };
+            } else |_| {}
+        }
+    }
+    return .{ .path = spec, .scale = 1.0 };
+}
+
+fn loadLoraMatrices(io: Io, alloc: std.mem.Allocator, spec: []const u8) ![]LoraMatrix {
+    const parsed = parseLoraSpec(spec);
+    var lf = try gguf.GgufFile.open(io, alloc, parsed.path);
+    defer lf.close();
+    const alpha_meta = lf.getF32("adapter.lora.alpha");
+
+    var list: std.ArrayList(LoraMatrix) = .empty;
+    for (lf.tensor_list.items) |ta| {
+        if (!std.mem.endsWith(u8, ta.name, ".lora_a")) continue;
+        const base_name = ta.name[0 .. ta.name.len - ".lora_a".len];
+        const b_name = try std.fmt.allocPrint(alloc, "{s}.lora_b", .{base_name});
+        const tb = lf.getTensor(b_name) orelse return error.MissingLoraB;
+        if (ta.n_dims != 2 or tb.n_dims != 2) return error.InvalidLoraShape;
+        const cols: usize = @intCast(ta.cols());
+        const rank: usize = @intCast(ta.rows());
+        const b_rank: usize = @intCast(tb.cols());
+        const rows: usize = @intCast(tb.rows());
+        if (rank == 0 or rank != b_rank) return error.InvalidLoraShape;
+
+        const a_buf = try alloc.alloc(f32, rank * cols);
+        const b_buf = try alloc.alloc(f32, rows * rank);
+        const a_raw = lf.tensorSlice(ta);
+        const b_raw = lf.tensorSlice(tb);
+        const a_rb: usize = @intCast(ta.ggml_type.rowBytes(cols));
+        const b_rb: usize = @intCast(tb.ggml_type.rowBytes(rank));
+        for (0..rank) |k| quant.dequantRowScalar(ta.ggml_type, a_raw[k * a_rb ..][0..a_rb], a_buf[k * cols ..][0..cols]);
+        for (0..rows) |r| quant.dequantRowScalar(tb.ggml_type, b_raw[r * b_rb ..][0..b_rb], b_buf[r * rank ..][0..rank]);
+
+        const alpha = alpha_meta orelse @as(f32, @floatFromInt(rank));
+        try list.append(alloc, .{
+            .target = try alloc.dupe(u8, base_name),
+            .a = a_buf,
+            .b = b_buf,
+            .rank = rank,
+            .cols = cols,
+            .rows = rows,
+            .scale = parsed.scale * (alpha / @as(f32, @floatFromInt(rank))),
+        });
+    }
+    if (list.items.len == 0) return error.EmptyLoraAdapter;
+    return list.items;
+}
+
+fn findLora(loras: []const LoraMatrix, name: []const u8) ?*const LoraMatrix {
+    for (loras) |*lm| {
+        if (std.mem.eql(u8, lm.target, name)) return lm;
+    }
+    return null;
+}
+
+fn addLoraRow(lm: *const LoraMatrix, row: usize, dst: []f32) void {
+    const F32x8 = @Vector(8, f32);
+    const cols = lm.cols;
+    const b_row = lm.b[row * lm.rank ..][0..lm.rank];
+    for (0..lm.rank) |k| {
+        const coeff = lm.scale * b_row[k];
+        if (coeff == 0.0) continue;
+        const a_row = lm.a[k * cols ..][0..cols];
+        const vc: F32x8 = @splat(coeff);
+        var c: usize = 0;
+        while (c + 8 <= cols) : (c += 8) {
+            const vd: F32x8 = dst[c..][0..8].*;
+            const va: F32x8 = a_row[c..][0..8].*;
+            dst[c..][0..8].* = @mulAdd(F32x8, vc, va, vd);
+        }
+        while (c < cols) : (c += 1) dst[c] += coeff * a_row[c];
+    }
+}
+
+fn writeQ8Xe2Matrix(w: *Io.Writer, src: []const u8, from: gguf.GgmlType, cols: usize, lora: ?*const LoraMatrix) !void {
     const rb: usize = @intCast(from.rowBytes(cols));
     var values: [g.residual]f32 = undefined;
     var out: [g.residual / 32 * 34]u8 = undefined;
     const out_rb = cols / 32 * 34;
     var offset: usize = 0;
-    while (offset < src.len) : (offset += rb) {
+    var row: usize = 0;
+    while (offset < src.len) : ({
+        offset += rb;
+        row += 1;
+    }) {
         quant.dequantRowScalar(from, src[offset..][0..rb], values[0..cols]);
+        if (lora) |lm| addLoraRow(lm, row, values[0..cols]);
         quant.quantQ8Xe2Row(values[0..cols], out[0..out_rb]);
         try w.writeAll(out[0..out_rb]);
     }
@@ -400,7 +502,7 @@ fn writeXe2Matrix(w: *Io.Writer, src: []const u8, from: gguf.GgmlType, cols: usi
 fn writeExpertMatrix(w: *Io.Writer, src: []const u8, from: gguf.GgmlType, to: gguf.GgmlType, cols: usize) !void {
     if (from == to) return w.writeAll(src);
     if (to == .q4_xe2) return writeXe2Matrix(w, src, from, cols);
-    if (to == .q8_xe2) return writeQ8Xe2Matrix(w, src, from, cols);
+    if (to == .q8_xe2) return writeQ8Xe2Matrix(w, src, from, cols, null);
     const rb: usize = @intCast(from.rowBytes(cols));
     var values: [g.hidden]f32 = undefined;
     var out: [g.hidden / 32 * 18]u8 = undefined;
@@ -413,10 +515,10 @@ fn writeExpertMatrix(w: *Io.Writer, src: []const u8, from: gguf.GgmlType, to: gg
 }
 
 pub fn write(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_path: []const u8, output_path: []const u8, log: *Io.Writer) !void {
-    return writeEx(io, alloc, trunk_path, ple_path, output_path, .q4, log);
+    return writeEx(io, alloc, trunk_path, ple_path, output_path, .q4, null, log);
 }
 
-pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_path: []const u8, output_path: []const u8, expert_mode: ExpertMode, log: *Io.Writer) !void {
+pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_path: []const u8, output_path: []const u8, expert_mode: ExpertMode, lora_spec: ?[]const u8, log: *Io.Writer) !void {
     try quant.requireAvx2();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -424,6 +526,12 @@ pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
     var trunk = try gguf.GgufFile.open(io, a, trunk_path);
     defer trunk.close();
     try g.validateTrunk(&trunk);
+
+    const loras: []LoraMatrix = if (lora_spec) |ls| try loadLoraMatrices(io, a, ls) else &.{};
+    for (loras) |lm| {
+        try log.print("Baking LoRA into {s} (rank={d}, shape={d}x{d}, scale={d:.4})\n", .{ lm.target, lm.rank, lm.rows, lm.cols, lm.scale });
+    }
+    try log.flush();
 
     var shard = try gguf.GgufFile.open(io, a, ple_path);
     defer shard.close();
@@ -468,7 +576,7 @@ pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
         switch (entry.payload) {
             .direct => |bytes| try w.writeAll(bytes),
             .requant_xe2 => |rq| try writeXe2Matrix(w, rq.data, rq.from, rq.cols),
-            .requant_q8xe2 => |rq| try writeQ8Xe2Matrix(w, rq.data, rq.from, rq.cols),
+            .requant_q8xe2 => |rq| try writeQ8Xe2Matrix(w, rq.data, rq.from, rq.cols, findLora(loras, t.name)),
             .columns => |part| {
                 for (0..t.rows()) |row| try w.writeAll(part.data[row * part.src_row + part.skip ..][0 .. part.src_row / 2]);
             },
@@ -497,6 +605,77 @@ pub fn writeEx(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_pat
     try output.file.sync(io);
     try output.link(io);
     try log.print("Wrote {s} ({d} bytes of tensors and alignment)\n", .{ output_path, end });
+}
+
+/// Fast in-place LoRA baker: reads un-requantized base matrix from `trunk_path`,
+/// merges `scale * (B @ A)` in FP32, re-quantizes to Q8_0_XE2, and overwrites the
+/// matching tensor inside an existing packed `.kestrel` file (bit-identical to full `pack --lora`).
+pub fn applyLora(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, packed_path: []const u8, lora_spec: []const u8, log: *Io.Writer) !void {
+    try quant.requireAvx2();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var trunk = try gguf.GgufFile.open(io, a, trunk_path);
+    defer trunk.close();
+    try g.validateTrunk(&trunk);
+
+    var pkg = try gguf.GgufFile.openHeaderOnly(io, a, packed_path);
+    defer pkg.close();
+    if (pkg.getU32("zeqwen.format") == null) return error.PackedModelRequired;
+
+    const loras = try loadLoraMatrices(io, a, lora_spec);
+
+    var out_file = try Io.Dir.cwd().openFile(io, packed_path, .{ .mode = .read_write });
+    defer out_file.close(io);
+
+    for (loras) |*lm| {
+        const src_t = trunk.getTensor(lm.target) orelse return error.MissingLoraTarget;
+        const dst_t = pkg.getTensor(lm.target) orelse return error.MissingLoraTarget;
+        if (src_t.n_dims != 2 or dst_t.n_dims != 2 or
+            src_t.cols() != lm.cols or src_t.rows() != lm.rows or
+            dst_t.cols() != lm.cols or dst_t.rows() != lm.rows or
+            dst_t.ggml_type != .q8_xe2)
+            return error.InvalidLoraShape;
+
+        const src_raw = trunk.tensorSlice(src_t);
+        const src_rb: usize = @intCast(src_t.ggml_type.rowBytes(lm.cols));
+        const out_rb: usize = @intCast(gguf.GgmlType.q8_xe2.rowBytes(lm.cols));
+        const dst_base_off = pkg.tensorFileOffset(dst_t);
+
+        const chunk_rows: usize = 2048;
+        const buf = try a.alloc(u8, chunk_rows * out_rb);
+        var values: [g.residual]f32 = undefined;
+        var orig_row: [g.residual]f32 = undefined;
+        var max_delta: f32 = 0.0;
+        var sq_sum: f64 = 0.0;
+
+        var row: usize = 0;
+        while (row < lm.rows) {
+            const take = @min(chunk_rows, lm.rows - row);
+            for (0..take) |i| {
+                const r = row + i;
+                quant.dequantRowScalar(src_t.ggml_type, src_raw[r * src_rb ..][0..src_rb], values[0..lm.cols]);
+                @memcpy(orig_row[0..lm.cols], values[0..lm.cols]);
+                addLoraRow(lm, r, values[0..lm.cols]);
+                for (0..lm.cols) |c| {
+                    const d = values[c] - orig_row[c];
+                    const ad = @abs(d);
+                    if (ad > max_delta) max_delta = ad;
+                    sq_sum += @as(f64, d) * @as(f64, d);
+                }
+                quant.quantQ8Xe2Row(values[0..lm.cols], buf[i * out_rb ..][0..out_rb]);
+            }
+            try out_file.writePositionalAll(io, buf[0 .. take * out_rb], dst_base_off + @as(u64, row) * out_rb);
+            row += take;
+        }
+        const rms = @sqrt(sq_sum / @as(f64, @floatFromInt(lm.rows * lm.cols)));
+        try log.print("Merged LoRA into {s} (rank={d}, {d}x{d}, scale={d:.4} | max_dW={d:.5}, rms_dW={d:.6})\n", .{
+            lm.target, lm.rank, lm.rows, lm.cols, lm.scale, max_delta, rms,
+        });
+        try log.flush();
+    }
+    try out_file.sync(io);
 }
 
 pub fn inspect(io: Io, alloc: std.mem.Allocator, trunk_path: []const u8, ple_path: []const u8, out: *Io.Writer) !void {
@@ -542,6 +721,35 @@ test "packed slots keep each matrix aligned and preserve codec strides" {
     try std.testing.expectEqual(@as(usize, 450560), layout.size[2]);
     for (layout.offset) |offset| try std.testing.expectEqual(@as(usize, 0), offset % 64);
     try std.testing.expectEqual(@as(usize, 0), layout.stride % 64);
+}
+
+test "addLoraRow computes scale * (B @ A) accurately across SIMD and scalar paths" {
+    var a = [_]f32{
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        2, 0, 2, 0, 2, 0, 2, 0, 2, 0,  2,  0,  2,  0,  2,  0,
+    };
+    var b = [_]f32{ 0.5, -1.0, 2.0, 3.0 };
+    const lm: LoraMatrix = .{
+        .target = "output.weight",
+        .a = &a,
+        .b = &b,
+        .rank = 2,
+        .cols = 16,
+        .rows = 2,
+        .scale = 0.5,
+    };
+    var row0: [16]f32 = @splat(10.0);
+    addLoraRow(&lm, 0, &row0);
+    for (0..16) |c| {
+        const want = 10.0 + 0.5 * (0.5 * a[c] - 1.0 * a[16 + c]);
+        try std.testing.expectApproxEqAbs(want, row0[c], 1e-6);
+    }
+    var row1: [16]f32 = @splat(-1.0);
+    addLoraRow(&lm, 1, &row1);
+    for (0..16) |c| {
+        const want = -1.0 + 0.5 * (2.0 * a[c] + 3.0 * a[16 + c]);
+        try std.testing.expectApproxEqAbs(want, row1[c], 1e-6);
+    }
 }
 
 test "PLE fills missing predecessors with the hash EOS and resets at EOS" {

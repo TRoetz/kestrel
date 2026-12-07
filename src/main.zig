@@ -15,9 +15,40 @@ const bench_mod = @import("bench.zig");
 const default_model = "";
 const default_ple = "";
 
-const auto_model_path = "models\\Qwen4-35B-A3B-UD-IQ3_S.kestrel";
-const auto_ple_path = "models\\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf";
-const auto_mmproj_path = "models\\mmproj-F16.gguf";
+const auto_model_path = "models\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel";
+const auto_ple_path = "models\\Qwen4-35B-A3B-ngram-Q8_0.gguf";
+const auto_mmproj_path = "models\\mmproj-Qwen4-35B-A3B-BF16.gguf";
+const legacy_model_path = "models\\Qwen4-35B-A3B-UD-IQ3_S.kestrel";
+const legacy_ple_path = "models\\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf";
+const legacy_mmproj_path = "models\\mmproj-F16.gguf";
+
+extern "kernel32" fn CreateMutexA(lpMutexAttributes: ?*anyopaque, bInitialOwner: i32, lpName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "kernel32" fn CloseHandle(hObject: *anyopaque) callconv(.winapi) i32;
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+const InstanceLock = struct {
+    handle: *anyopaque,
+
+    fn acquire() !InstanceLock {
+        const h = CreateMutexA(null, 0, "Local\\kestrel_gpu_engine_lock") orelse return error.MutexCreateFailed;
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            _ = CloseHandle(h);
+            std.debug.print(
+                "error: Another kestrel instance is already running.\n" ++
+                    "Close the running kestrel process first (e.g. `Stop-Process -Name kestrel`) to prevent GPU VRAM/RAM exhaustion.\n",
+                .{},
+            );
+            return error.AlreadyRunning;
+        }
+        return .{ .handle = h };
+    }
+
+    fn release(self: InstanceLock) void {
+        _ = CloseHandle(self.handle);
+    }
+};
 
 const PullFile = struct {
     name: []const u8,
@@ -29,22 +60,22 @@ const PullFile = struct {
 
 const pull_files = [_]PullFile{
     .{
-        .name = "Qwen4-35B-A3B-UD-IQ3_S.kestrel",
-        .url = "https://huggingface.co/orphytype/Qwen4-35B-A3B-UD-IQ3_S-kestrel/resolve/main/Qwen4-35B-A3B-UD-IQ3_S.kestrel",
-        .expected_bytes = 21_041_045_504,
-        .label = "Packed model weights (~19.6 GiB)",
+        .name = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel",
+        .url = "https://huggingface.co/orphytype/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-kestrel/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.kestrel",
+        .expected_bytes = 21_676_580_864,
+        .label = "Packed model weights (~20.2 GiB)",
     },
     .{
-        .name = "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
-        .url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
-        .expected_bytes = 11_520_258_240,
-        .label = "PLE / n-gram shard (~10.7 GiB)",
+        .name = "Qwen4-35B-A3B-ngram-Q8_0.gguf",
+        .url = "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+        .expected_bytes = 21_760_487_616,
+        .label = "PLE / n-gram Q8_0 shard (~20.3 GiB)",
     },
     .{
-        .name = "mmproj-F16.gguf",
-        .url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf",
-        .expected_bytes = 899_283_200,
-        .label = "Vision encoder (~0.84 GiB)",
+        .name = "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        .url = "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-BF16.gguf",
+        .expected_bytes = 902_822_048,
+        .label = "Vision encoder BF16 (~0.84 GiB)",
         .is_vision = true,
     },
 };
@@ -165,6 +196,7 @@ const Options = struct {
     gpu_index: ?usize = null,
     kv_mode: sealkv.Mode = .k4v2,
     profile: bool = false,
+    batched_decode_opt: ?bool = null,
     top: usize = 10,
     temp: ?f32 = null,
     think_temp: ?f32 = null,
@@ -194,6 +226,10 @@ const Options = struct {
 
             } else if (eq(k, "--profile")) {
                 opt.profile = true;
+            } else if (eq(k, "--batched-decode")) {
+                opt.batched_decode_opt = true;
+            } else if (eq(k, "--imm-decode")) {
+                opt.batched_decode_opt = false;
             } else {
                 i += 1;
                 if (i == args.len) return error.MissingOptionValue;
@@ -217,8 +253,14 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
         if (fileExists(io, auto_model_path) and fileExists(io, auto_ple_path)) {
             opt.model = auto_model_path;
             opt.ple = auto_ple_path;
-            if (opt.mmproj == null and fileExists(io, auto_mmproj_path)) {
-                opt.mmproj = auto_mmproj_path;
+            if (opt.mmproj == null) {
+                if (fileExists(io, auto_mmproj_path)) opt.mmproj = auto_mmproj_path else if (fileExists(io, legacy_mmproj_path)) opt.mmproj = legacy_mmproj_path;
+            }
+        } else if (fileExists(io, legacy_model_path) and fileExists(io, legacy_ple_path)) {
+            opt.model = legacy_model_path;
+            opt.ple = legacy_ple_path;
+            if (opt.mmproj == null) {
+                if (fileExists(io, auto_mmproj_path)) opt.mmproj = auto_mmproj_path else if (fileExists(io, legacy_mmproj_path)) opt.mmproj = legacy_mmproj_path;
             }
         }
     }
@@ -227,12 +269,15 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
         return error.MissingModelPath;
     }
     if ((eq(command, "run") or eq(command, "logits")) and opt.prompt == null) return error.MissingPrompt;
+    const lock = try InstanceLock.acquire();
+    defer lock.release();
     const load_begin = std.Io.Clock.awake.now(io);
     const reserve_df: usize = if (opt.dflash != null) 390 else 0;
     const engine = try Engine.initEx(io, alloc, opt.model, opt.ple, opt.context, opt.experts, opt.pin, opt.usm, opt.l2_ram_gb, opt.vram_cap_mb, reserve_df, opt.gpu_index, opt.kv_mode);
     defer engine.deinit();
     engine.qsa_gpu = opt.gpu_qsa;
     engine.profile_detail = opt.profile;
+    if (opt.batched_decode_opt) |bd| engine.prefer_batched_decode = bd;
     engine.sampling = .{
         .think_budget = opt.think_budget,
         .temp = opt.temp,
@@ -405,9 +450,21 @@ pub fn main(init: std.process.Init) !void {
         try pullModels(io, alloc, args[2..], out);
     } else if (std.mem.eql(u8, command, "inspect") and args.len == 4) {
         try pack.inspect(io, alloc, args[2], args[3], out);
-    } else if (std.mem.eql(u8, command, "pack") and (args.len == 5 or (args.len == 7 and eq(args[5], "--experts")))) {
-        const emode: pack.ExpertMode = if (args.len == 7) try pack.ExpertMode.parse(args[6]) else .q4;
-        try pack.writeEx(io, alloc, args[2], args[3], args[4], emode, out);
+    } else if (std.mem.eql(u8, command, "pack") and args.len >= 5) {
+        var emode: pack.ExpertMode = .q4;
+        var lora_spec: ?[]const u8 = null;
+        var i: usize = 5;
+        while (i < args.len) : (i += 2) {
+            if (i + 1 >= args.len) return error.MissingOptionValue;
+            if (eq(args[i], "--experts")) {
+                emode = try pack.ExpertMode.parse(args[i + 1]);
+            } else if (eq(args[i], "--lora")) {
+                lora_spec = args[i + 1];
+            } else return error.UnknownOption;
+        }
+        try pack.writeEx(io, alloc, args[2], args[3], args[4], emode, lora_spec, out);
+    } else if (std.mem.eql(u8, command, "apply-lora") and args.len == 5) {
+        try pack.applyLora(io, alloc, args[2], args[3], args[4], out);
     } else if (std.mem.eql(u8, command, "tokenize") and args.len == 4) {
         var file = try gguf.GgufFile.open(io, alloc, args[2]);
         defer file.close();
@@ -423,6 +480,8 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("error: syncbench requires --model <model.kestrel> --ple <ple-shard.gguf>\n", .{});
             return error.MissingModelPath;
         }
+        const lock = try InstanceLock.acquire();
+        defer lock.release();
         const engine = try Engine.init(io, alloc, opt.model, opt.ple, 256, opt.experts, false, false, opt.l2_ram_gb orelse 14, opt.vram_cap_mb, 0);
         defer engine.deinit();
         const begin = std.Io.Clock.awake.now(io);
@@ -471,12 +530,14 @@ pub fn main(init: std.process.Init) !void {
                 "  run   [--model <pack> --ple <ple>] --prompt <t> Single-shot CLI generation\n" ++
                 "  verify [--model <pack> --ple <ple>]             Verify GPU vs CPU math parity\n" ++
                 "  bench [--prompt-tokens 4096] [--tokens 128]     Standard hardware benchmark (saves to BENCHMARKS.md)\n" ++
-                "  pack <trunk.gguf> <ple.gguf> <out.kestrel> [--experts q4|q8|keep]\n" ++
+                "  pack <trunk.gguf> <ple.gguf> <out.kestrel> [--experts q4|q8|keep] [--lora <lora.gguf>[:scale]]\n" ++
                 "                                                  Pack GGUF for Xe2/ACM + Direct I/O (default MSE-refined q4)\n" ++
+                "  apply-lora <trunk.gguf> <pack.kestrel> <lora.gguf>[:scale]\n" ++
+                "                                                  Merge a GGUF LoRA cleanly into an existing .kestrel file\n" ++
                 "  probe                                           List Intel Arc Level Zero devices\n" ++
                 "  syncbench --model <pack> --ple <ple>            Per-matrix bandwidth microbenchmark\n\n" ++
                 "Common Options (serve / run):\n" ++
-                "  --mmproj <mmproj-F16.gguf>   Enable GPU-accelerated 768px Vision encoder (auto-detected in .\\models\\)\n" ++
+                "  --mmproj <mmproj-BF16.gguf>  Enable GPU-accelerated 768px Vision encoder (auto-detected in .\\models\\)\n" ++
                 "  --ctx <tokens>               Context window (auto: 131072 on 10 GB B570, 262144 on 12+ GB or --kv k2v2)\n" ++
                 "  --kv <k4v2|k2v2|k4v4>        SealKV CPTC KV cache mode (default: k4v2; k2v2 saves ~690 MiB VRAM @ 256K)\n" ++
                 "  --gpu <index>                Select Intel GPU index from `kestrel probe` (default auto discrete)\n" ++
@@ -494,6 +555,12 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.flush();
 }
+test "InstanceLock prevents concurrent kestrel GPU engine instances" {
+    const first = try InstanceLock.acquire();
+    defer first.release();
+    try std.testing.expectError(error.AlreadyRunning, InstanceLock.acquire());
+}
+
 test {
     _ = @import("geometry.zig");
     _ = @import("kvq.zig");

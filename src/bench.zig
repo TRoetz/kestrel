@@ -6,7 +6,7 @@ const generate = @import("generate.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const version = "v0.1.2";
+pub const version = "v0.2.0";
 
 const MEMORYSTATUSEX = extern struct {
     dwLength: u32 = @sizeOf(MEMORYSTATUSEX),
@@ -203,7 +203,10 @@ pub fn run(io: Io, engine: *Engine, alloc: Allocator, prompt_tokens: usize, gen_
     try out.flush();
     const res = try generate.run(io, engine, alloc, input_main, gen_tokens);
     defer res.deinit(alloc);
-    if (engine.profile_detail) engine.printDecodeProfile();
+    if (engine.profile_detail) {
+        engine.printDecodeProfile();
+        engine.printDecodeGpuDiag(input_main[input_main.len - 1]) catch {};
+    }
     const prefill_tps = @as(f64, @floatFromInt(res.input_tokens)) / res.prefill_secs;
     const decode_tps = @as(f64, @floatFromInt(res.generated -| 1)) / res.decode_secs;
     const l1_hit_pct = 100.0 * res.cache_hit_rate;

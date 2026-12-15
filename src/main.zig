@@ -517,6 +517,7 @@ const Options = struct {
     prompt_tokens: usize = bench_mod.default_prompt_tokens,
     bench_full: bool = false,
     port: u16 = 8080,
+    host: []const u8 = "127.0.0.1",
     prompt: ?[]const u8 = null,
     raw: bool = false,
     thinking: bool = false,
@@ -617,7 +618,7 @@ const Options = struct {
                         opt.bench_full = false;
                         opt.prompt_tokens = pr.promptTokens();
                     }
-                } else if (eq(k, "--ctx")) opt.context = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--tokens")) opt.new_tokens = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--expert-slots")) opt.experts = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--port")) opt.port = try std.fmt.parseInt(u16, v, 10) else if (eq(k, "--think-budget")) opt.think_budget = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--ram-cap")) opt.ram_cap_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--l2-ram-gb")) opt.l2_ram_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--vram-cap-mb")) opt.vram_cap_mb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--gpu")) opt.gpu_index = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--kv")) opt.kv_mode = try sealkv.Mode.parse(v) else if (eq(k, "--top")) opt.top = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--temp")) opt.temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--think-temp")) opt.think_temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-p")) opt.top_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-k")) opt.top_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--min-p")) opt.min_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--presence-penalty")) opt.presence_penalty = try std.fmt.parseFloat(f32, v) else if (eq(k, "--cjk-guard")) opt.cjk_guard = try tok.CjkGuard.parse(v) else return error.UnknownOption;
+                } else if (eq(k, "--ctx")) opt.context = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--tokens")) opt.new_tokens = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--expert-slots")) opt.experts = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--port")) opt.port = try std.fmt.parseInt(u16, v, 10) else if (eq(k, "--host")) opt.host = v else if (eq(k, "--think-budget")) opt.think_budget = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--ram-cap")) opt.ram_cap_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--l2-ram-gb")) opt.l2_ram_gb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--vram-cap-mb")) opt.vram_cap_mb = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--gpu")) opt.gpu_index = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--kv")) opt.kv_mode = try sealkv.Mode.parse(v) else if (eq(k, "--top")) opt.top = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--temp")) opt.temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--think-temp")) opt.think_temp = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-p")) opt.top_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--top-k")) opt.top_k = try std.fmt.parseInt(usize, v, 10) else if (eq(k, "--min-p")) opt.min_p = try std.fmt.parseFloat(f32, v) else if (eq(k, "--presence-penalty")) opt.presence_penalty = try std.fmt.parseFloat(f32, v) else if (eq(k, "--cjk-guard")) opt.cjk_guard = try tok.CjkGuard.parse(v) else return error.UnknownOption;
             }
         }
         return opt;
@@ -846,7 +847,7 @@ fn infer(init: std.process.Init, command: []const u8, opt_in: Options, out: *std
     if (eq(command, "serve")) {
         update_check.spawnAsync(io, bench_mod.version);
         try engine.preloadExperts();
-        return server.serve(io, alloc, engine, opt.port);
+        return server.serve(io, alloc, engine, opt.host, opt.port);
     }
     if (eq(command, "logits")) {
         const input = try engine.tokenizer.encode(alloc, opt.prompt.?, false);

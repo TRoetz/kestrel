@@ -75,11 +75,11 @@ fn connWorker(ctx: ConnCtx) void {
     };
 }
 
-pub fn serve(io: Io, alloc: std.mem.Allocator, engine: *Engine, port: u16) !void {
-    const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+pub fn serve(io: Io, alloc: std.mem.Allocator, engine: *Engine, host: []const u8, port: u16) !void {
+    const addr = try Io.net.IpAddress.parse(host, port);
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
-    ui.printServerReady(port, engine.context);
+    ui.printServerReady(host, port, engine.context);
     while (true) {
         const stream = server.accept(io) catch |err| {
             ui.printErr("accept: {s}", .{@errorName(err)});

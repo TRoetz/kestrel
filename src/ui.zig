@@ -414,15 +414,15 @@ fn fmtPlusNum(buf: *[32]u8, n: usize) []const u8 {
     return std.fmt.bufPrint(buf, "+{s}", .{s}) catch "+?";
 }
 
-pub fn printServerReady(port: u16, ctx: usize) void {
+pub fn printServerReady(host: []const u8, port: u16, ctx: usize) void {
     clearLine();
     var ctx_buf: [32]u8 = undefined;
     std.debug.print(
-        "\n  {s}●{s} {s}http://127.0.0.1:{d}{s}  {s}·  ctx {s}{s}\n" ++
+        "\n  {s}●{s} {s}http://{s}:{d}{s}  {s}·  ctx {s}{s}\n" ++
             "    {s}OpenAI{s}     {s}/v1/chat/completions{s}\n" ++
             "    {s}Anthropic{s}  {s}/v1/messages{s}\n\n",
         .{
-            a(bcyn), a(rst), a(bld), port, a(rst), a(gry), fmtNum(&ctx_buf, ctx), a(rst),
+            a(bcyn), a(rst), a(bld), host, port, a(rst), a(gry), fmtNum(&ctx_buf, ctx), a(rst),
             a(bblu), a(rst), a(gry), a(rst),
             a(bmag), a(rst), a(gry), a(rst),
         },
@@ -742,7 +742,7 @@ pub fn printHelp(out: *std.Io.Writer, ver: []const u8) !void {
 
     try out.print("{s}Commands{s}\n", .{ a(bcyn), a(rst) });
     try H.cmd(out, "pull", "[--dir <path>] [--threads <1..32>] [--no-vision] [--pi-lora] [--dflash]", "Download Ora 3.5bpw weights, PLE shard, and vision encoder (default: 8 threads)");
-    try H.cmd(out, "serve", "[--mtp] [--port 8080] [options]", "Start OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/SSE server");
+    try H.cmd(out, "serve", "[--mtp] [--host <addr>] [--port 8080] [options]", "Start OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/SSE server");
     try H.cmd(out, "run", "--prompt <text> [--mtp] [--thinking] [options]", "Stream a single prompt directly in the terminal");
     try H.cmd(out, "bench", "[--16k|--32k|--64k|--128k|--full] [--tokens 4096] [--mtp]", "Run hardware benchmark, append to BENCHMARKS.md, and print a GitHub Issue block");
     try H.cmd(out, "verify", "[--model <pack> --ple <ple>]", "Check GPU vs CPU math parity");
